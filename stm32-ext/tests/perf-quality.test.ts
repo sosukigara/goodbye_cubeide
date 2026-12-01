@@ -5,6 +5,8 @@ import { decodeValue, type LeafMeta } from "../src/live/poller";
 import { readNewSamples } from "../src/live/manager";
 import { parseCproject } from "../src/parser/cproject";
 import { graphPanelHtml } from "../src/live/graphPanel";
+import { variablePanelHtml } from "../src/live/variablePanel";
+import { renderSidebar, SIDEBAR_PANEL_DEFAULT_STATE } from "../src/panels/sidebar";
 
 describe("performance & quality regressions", () => {
   it("decodeValue fast path matches exact signed, unsigned, float, bool, bitfield semantics", () => {
@@ -56,8 +58,31 @@ describe("performance & quality regressions", () => {
     expect(performance.now() - t0).toBeLessThan(250);
   });
 
-  it("graphPanelHtml exposes the freeze toggle button", () => {
+  it("graphPanelHtml exposes freeze toggle and Y-axis scale lock", () => {
     const html = graphPanelHtml(["sys.loop_hz"]);
     expect(html).toContain('data-testid="graph-freeze"');
+    expect(html).toContain('data-testid="graph-ylock"');
+  });
+
+  it("variablePanelHtml exposes watched-only filter and Dec/Hex click hint", () => {
+    const html = variablePanelHtml(["sys.loop_hz"]);
+    expect(html).toContain('data-testid="var-only-watched"');
+    expect(html).toContain("10進/16進切替");
+  });
+
+  it("renderSidebar exposes one-click log copy control", () => {
+    const html = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE);
+    expect(html).toContain('data-testid="log-copy"');
+  });
+
+  it("package.json declares keyboard shortcuts for build, flash, variables, and graph", () => {
+    const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as {
+      contributes: { keybindings?: { command: string; key: string }[] };
+    };
+    const cmds = (pkg.contributes.keybindings ?? []).map((k) => k.command);
+    expect(cmds).toContain("stm32ext.build");
+    expect(cmds).toContain("stm32ext.buildAndFlash");
+    expect(cmds).toContain("stm32ext.showVariables");
+    expect(cmds).toContain("stm32ext.showGraph");
   });
 });

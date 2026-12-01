@@ -16,7 +16,8 @@ Build, flash, live-monitor, and plot STM32 firmware directly inside VS Code — 
 | **Fast Build** | Generates `build-ext/build.ninja` directly from `.cproject` and builds with `ninja` + `ccache`, live progress bar, mtime-preserving incremental updates, and VS Code Problems integration |
 | **Safe Flash** | Confirmation modal + verified flashing via `pyOCD` (default) or `STM32_Programmer_CLI`, with probe-conflict detection |
 | **Live Watch** | No-halt SWD polling of DWARF-typed variables (100 Hz default, up to 200 Hz): `bool`, `float`/`double`, `enum`, signed/unsigned integers, bitfields, and UTF-8 strings |
-| **Oscilloscope Graph** | Dedicated editor-area panel with 1/5/10/30/60s windows, min-max envelope decimation (preserves transients/spikes), hover crosshair readout, freeze/resume, enum step lanes, and CSV export |
+| **Oscilloscope Graph** | Dedicated editor-area panel with 1/5/10/30/60s windows (`1`–`5`), min-max envelope decimation, hover crosshair readout, freeze/resume (`Space`), Y-axis scale lock (`Y`), enum step lanes, and CSV export |
+| **Status Bar & Shortcuts** | Always-on VS Code status bar buttons (`STM32 Build`, `Flash`, `Live`) and keybindings (`Ctrl+Alt+B`, `Ctrl+Alt+F`, `Ctrl+Alt+V`, `Ctrl+Alt+G`) |
 | **Typed Live Write** | 1/2/4/8-byte writes to any ELF-resolved symbol (not limited to `DebugGlobal`), guarded by modal confirmation, width/bounds verification, and audit logging |
 | **Cached DWARF Resolver** | Fast content-fingerprinted disk cache for `elf_resolve.py` with O(log N) CU bisect lookup and selective C++ demangling |
 | **Agent-Ready CLI** | `stm32` CLI (`info`, `ls`, `get`, `set`, `poll`, `flash`, `setup`) emitting strict single-object JSON on stdout |

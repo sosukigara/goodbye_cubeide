@@ -164,6 +164,7 @@ function graphSection(s: SidebarState): string {
 function logSection(s: SidebarState): string {
   return `<div class="ctrls">`
     + `<input data-testid="log-filter" type="text" placeholder="ログを絞り込み" value="">`
+    + `<button data-testid="log-copy" title="表示中のログをクリップボードへコピー">コピー</button>`
     + `<button data-testid="log-clear" title="ログを消去">消去</button>`
     + `<label class="chk"><input data-testid="log-autoscroll" type="checkbox" checked>自動スクロール</label>`
     + `</div>`
@@ -247,7 +248,10 @@ export const SIDEBAR_CSS = `<style>`
   + `.detail{margin:2px 0 3px;opacity:.75;font-size:.92em;white-space:pre-wrap}`
   + `.status{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}`
   + `.pill{font-weight:700;font-size:.86em;padding:2px 10px;border-radius:999px;background:rgba(127,127,127,.16)}`
-  + `.pill.ok{color:var(--vscode-testing-iconPassed,#4fc34f);background:rgba(56,138,52,.18)}`
+  + `@keyframes stm32pulse{0%,100%{opacity:1}50%{opacity:.55}}`
+  + `.pill.ok{color:var(--vscode-testing-iconPassed,#4fc34f);background:rgba(56,138,52,.18);box-shadow:0 0 0 1px rgba(79,195,79,.28)}`
+  + `.pill.run{animation:stm32pulse 1.4s ease-in-out infinite}`
+  + `button:active:not(:disabled),a.btn:active{transform:translateY(1px)}`
   + `.pill.bad{color:var(--vscode-testing-iconFailed,#f14c4c);background:rgba(241,76,76,.16)}`
   + `.pill.run{color:var(--vscode-testing-iconQueued,#e2c000);background:rgba(204,167,0,.16)}`
   + `.pill.idle{opacity:.65;font-weight:400}`
@@ -694,6 +698,7 @@ export const SIDEBAR_SCRIPT: string = [
   "onClick('live-add-watch', () => post('live-add-watch'));",
   "onClick('live-pause-toggle', () => post(st.live === 'paused' ? 'live-resume' : 'live-pause'));",
   "onClick('log-clear', () => { logBuf = []; renderLog(); post('log-clear'); });",
+  "onClick('log-copy', () => { const t = logNode ? (logNode.textContent || '') : ''; if (t && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).catch(() => {}); } });",
   "const graphName = () => String((gi ? gi.value : '') || '').trim();",
   // Series selection is the host's QuickPick (`var-pick`), the same route the
   // graph panel and the variable tab use: the host expands a picked group
@@ -727,6 +732,7 @@ export const SIDEBAR_SCRIPT: string = [
   // this box on every input event, which is what made the entry field and the
   // series list read as one control.
   "  gi.addEventListener('input', () => { applyGraph(); });",
+  "  gi.addEventListener('keydown', (ev) => { if (ev && ev.key === 'Enter') { const btn = el('graph-add'); if (btn && !btn.disabled && typeof btn.click === 'function') btn.click(); } });",
   "}",
   "if (la) la.addEventListener('change', () => { logPinned = !!la.checked; if (logPinned && logNode) logNode.scrollTop = logNode.scrollHeight; });",
   "if (lf) lf.addEventListener('input', () => {",

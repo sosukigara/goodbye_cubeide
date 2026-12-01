@@ -3057,6 +3057,25 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
   );
+  // Always-accessible status bar controls for one-click Build, Build & Flash, and Live Variables.
+  if (typeof vscode.window.createStatusBarItem === "function") {
+    const sbBuild = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
+    sbBuild.text = "$(tools) STM32 Build";
+    sbBuild.tooltip = "STM32: Build (Ninja + ccache) [Ctrl+Alt+B]";
+    sbBuild.command = "stm32ext.build";
+    sbBuild.show();
+    const sbFlash = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
+    sbFlash.text = "$(zap) Flash";
+    sbFlash.tooltip = "STM32: Build & Flash [Ctrl+Alt+F]";
+    sbFlash.command = "stm32ext.buildAndFlash";
+    sbFlash.show();
+    const sbLive = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    sbLive.text = "$(pulse) Live";
+    sbLive.tooltip = "STM32: Open Live Variables [Ctrl+Alt+V]";
+    sbLive.command = "stm32ext.showVariables";
+    sbLive.show();
+    context.subscriptions.push(sbBuild, sbFlash, sbLive);
+  }
   const openSidebar = (): Thenable<void> =>
     vscode.commands.executeCommand(`${SIDEBAR_VIEW_ID}.focus`);
   /**

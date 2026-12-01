@@ -68,6 +68,8 @@ const GRAPH_CSS = `<style>`
   + `button{cursor:pointer;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);border-color:transparent;transition:filter .12s ease}`
   + `button:hover{filter:brightness(1.15)}`
   + `button.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}`
+  + `button.active{background:var(--vscode-textLink-foreground,#3794ff);color:#fff}`
+  + `button:active{transform:translateY(1px)}`
   + `button:focus-visible,input:focus-visible,select:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4)}`
   + `.wrap{flex:1 1 auto;min-height:180px;position:relative;margin:2px 0 8px}`
   + `canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block;border:1px solid rgba(127,127,127,.22);border-radius:10px;background:var(--vscode-editor-background,#1e1e1e)}`
@@ -354,9 +356,12 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` const spanX = (xLast - x0) || 1;`
   + ` if (!Number.isFinite(lo)) { lo = 0; hi = 1; }`
   + ` if (hi === lo) hi = lo + 1;`
-  + ` const step = niceStep(hi - lo, 5);`
-  + ` const yMin = Math.floor(lo / step) * step;`
-  + ` const yMax = Math.ceil(hi / step) * step;`
+  + ` const effLo = G.yLocked ? G.yLockMin : lo;`
+  + ` const effHi = G.yLocked ? G.yLockMax : hi;`
+  + ` const step = niceStep((effHi - effLo) || 1, 5);`
+  + ` const yMin = G.yLocked ? G.yLockMin : Math.floor(effLo / step) * step;`
+  + ` const yMax = G.yLocked ? G.yLockMax : Math.ceil(effHi / step) * step;`
+  + ` G.lastYMin = yMin; G.lastYMax = yMax;`
   + ` const ySpan = (yMax - yMin) || 1;`
   + ` const yOf = (v) => plotBottom - ((v - yMin) / ySpan) * plotH;`
   + ` const xOf = (t) => plotLeft + ((t - x0) / spanX) * plotW;`
@@ -579,6 +584,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const cells = {};`
   + `  const put = (key, cls, text) => { const td = mk('td'); td.className = cls; td.textContent = text; tr.appendChild(td); cells[key] = td; };`
   + `  put('n', 'n', s.name);`
+  + `  if (cells.n && cells.n.style) cells.n.style.boxShadow = 'inset 3px 0 0 ' + s.color;`
   + `  put('min', 'v', '-');`
   + `  put('max', 'v', '-');`
   + `  put('last', 'v', '-');`
@@ -732,9 +738,14 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `q('[data-testid="graph-remove"]').addEventListener('click', () => remove(picker ? picker.value : ''));`
   + `q('[data-testid="graph-clear"]').addEventListener('click', removeAll);`
   + `q('[data-testid="graph-download-csv"]').addEventListener('click', downloadCsv);`
-  + `G.frozen = false; G.hoverX = null;`
+  + `G.frozen = false; G.hoverX = null; G.yLocked = false; G.yLockMin = 0; G.yLockMax = 1; G.lastYMin = 0; G.lastYMax = 1;`
   + `const freezeBtn = q('[data-testid="graph-freeze"]');`
-  + `if (freezeBtn) freezeBtn.addEventListener('click', () => { G.frozen = !G.frozen; freezeBtn.textContent = G.frozen ? '再開' : '一時停止'; note(G.frozen ? '波形を一時停止中' : '波形を再開しました'); schedule(); });`
+  + `const toggleFreeze = () => { G.frozen = !G.frozen; if (freezeBtn) { freezeBtn.textContent = G.frozen ? '再開' : '一時停止'; freezeBtn.className = G.frozen ? 'active' : ''; } note(G.frozen ? '波形を一時停止中 (Spaceで再開)' : '波形を再開しました'); schedule(); };`
+  + `if (freezeBtn) freezeBtn.addEventListener('click', toggleFreeze);`
+  + `const yLockBtn = q('[data-testid="graph-ylock"]');`
+  + `const toggleYLock = () => { G.yLocked = !G.yLocked; if (G.yLocked) { G.yLockMin = G.lastYMin; G.yLockMax = G.lastYMax > G.lastYMin ? G.lastYMax : G.lastYMin + 1; } if (yLockBtn) { yLockBtn.textContent = G.yLocked ? 'Y軸: 固定' : 'Y軸: 自動'; yLockBtn.className = G.yLocked ? 'active' : ''; } note(G.yLocked ? 'Y軸スケールを固定しました' : 'Y軸オートスケールに戻しました'); schedule(); };`
+  + `if (yLockBtn) yLockBtn.addEventListener('click', toggleYLock);`
+  + `if (typeof window.addEventListener === 'function') { window.addEventListener('keydown', (e) => { if (!e) return; const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : ''; if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; if (e.key === ' ') { if (e.preventDefault) e.preventDefault(); toggleFreeze(); } else if (e.key === 'y' || e.key === 'Y') { toggleYLock(); } else if (e.key >= '1' && e.key <= '5') { const wins = [1000, 5000, 10000, 30000, 60000]; const ms = wins[parseInt(e.key, 10) - 1]; if (ms) { if (winSel) winSel.value = String(ms); setWindow(ms); } } }); }`
   + `if (canvas && typeof canvas.addEventListener === 'function') {`
   + ` canvas.addEventListener('mousemove', (e) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null; if (!r || !e) return; G.hoverX = e.clientX - r.left; schedule(); });`
   + ` canvas.addEventListener('mouseleave', () => { if (G.hoverX !== null) { G.hoverX = null; schedule(); } });`
@@ -773,7 +784,8 @@ export function graphPanelHtml(selected: readonly string[] = []): string {
     + GRAPH_WINDOW_OPTIONS.map((ms) =>
       `<option value="${ms}"${ms === DEFAULT_WINDOW_MS ? " selected" : ""}>${ms / 1000}s</option>`).join("")
     + `</select>`
-    + `<button data-testid="graph-freeze" type="button" title="波形描画を一時停止 / 再開">一時停止</button>`
+    + `<button data-testid="graph-ylock" type="button" title="Y軸スケールを固定 / 自動切替 (Y)">Y軸: 自動</button>`
+    + `<button data-testid="graph-freeze" type="button" title="波形描画を一時停止 / 再開 (Space)">一時停止</button>`
     + `<button data-testid="graph-download-csv" type="button" title="表示中の系列をCSVで保存">CSV保存</button></div>`
     + `<span data-testid="graph-y-unit" class="note"></span></div>`
     + `<p data-testid="graph-error" class="err msg" role="alert"></p>`

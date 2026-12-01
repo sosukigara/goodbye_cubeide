@@ -127,6 +127,15 @@ The sidebar HTML is rendered **once** at startup and updated incrementally via `
 - `STM32: Build (Ninja + ccache)` / `STM32: Build & Flash` / `STM32: Flash ELF`
 - `STM32: Select Target Project` / `STM32: Diagnose` / `STM32: Open Build Diagnostic Location`
 
+### Keyboard Shortcuts & Status Bar
+
+Always-on status bar buttons (**STM32 Build**, **Flash**, **Live**) and default keybindings (`Cmd+Alt+*` on macOS):
+
+- `Ctrl+Alt+B` — Build (`stm32ext.build`)
+- `Ctrl+Alt+F` — Build & Flash (`stm32ext.buildAndFlash`)
+- `Ctrl+Alt+V` — Open Variables Panel (`stm32ext.showVariables`; press `/` to focus search, click a value cell to toggle Dec/Hex, or check **Watched only**)
+- `Ctrl+Alt+G` — Open Graph Panel (`stm32ext.showGraph`; press `Space` to freeze/resume, `Y` to lock Y-axis scale, `1`–`5` to switch time window)
+
 ## Write Safety Rules
 
 Enforced in `src/live/allowlist.ts` and re-verified inside `scripts/live_write.py`:

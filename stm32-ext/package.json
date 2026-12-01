@@ -124,6 +124,28 @@
         "title": "STM32: ビルドエラーの位置を開く"
       }
     ],
+    "keybindings": [
+      {
+        "command": "stm32ext.build",
+        "key": "ctrl+alt+b",
+        "mac": "cmd+alt+b"
+      },
+      {
+        "command": "stm32ext.buildAndFlash",
+        "key": "ctrl+alt+f",
+        "mac": "cmd+alt+f"
+      },
+      {
+        "command": "stm32ext.showVariables",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v"
+      },
+      {
+        "command": "stm32ext.showGraph",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {

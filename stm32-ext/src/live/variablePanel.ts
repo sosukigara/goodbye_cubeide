@@ -52,7 +52,9 @@ const VAR_CSS = `<style>`
   + `table.vars tbody tr:hover td{background:rgba(127,127,127,.09)}`
   + `table.vars tbody tr:last-child td{border-bottom:none}`
   + `td.n{font-family:var(--vscode-editor-font-family,monospace);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:38vw}`
-  + `td.v{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;max-width:22vw;overflow:hidden;text-overflow:ellipsis;font-weight:600}`
+  + `td.v{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;max-width:22vw;overflow:hidden;text-overflow:ellipsis;font-weight:600;cursor:pointer;transition:background-color .3s ease}`
+  + `td.v[data-changed="1"]{background-color:rgba(55,148,255,.22)}`
+  + `label.chk{display:inline-flex;align-items:center;gap:4px;font-size:.9em;cursor:pointer;user-select:none}`
   + `td.w input{width:130px;max-width:18vw;padding:2px 6px}`
   + `td.o{white-space:nowrap;text-align:right}`
   + `td.o button{padding:1px 8px;line-height:1.5;border-radius:6px}`
@@ -294,6 +296,7 @@ const VAR_SCRIPT = `var __SEED = __VAR_SEED__;`
   + ` tr.setAttribute('data-watched', V.watched[name] ? '1' : '0');`
   + ` const n = mk('td'); n.className = 'n'; n.textContent = name; n.title = name;`
   + ` const v = mk('td'); v.className = 'v'; v.textContent = '-';`
+  + ` v.addEventListener('click', () => { V.hexMode[name] = !V.hexMode[name]; paintRow(tr); });`
   + ` const w = mk('td'); w.className = 'w';`
   + ` const inp = mk('input');`
   + ` inp.setAttribute('type', 'text');`
@@ -382,19 +385,26 @@ const VAR_SCRIPT = `var __SEED = __VAR_SEED__;`
   + ` }`
   + ` const raw = V.last.has(name) ? V.last.get(name) : '';`
   + ` const d = decode(name, raw);`
-  + ` const nextText = raw === '' ? '-' : d.label;`
-  + ` const nextTitle = name + ' [' + d.note + '] ' + String(raw);`
-  + ` if (cells[1].textContent !== nextText) cells[1].textContent = nextText;`
+  + ` const nextText = raw === '' ? '-' : (V.hexMode[name] ? String(raw) : d.label);`
+  + ` const nextTitle = name + ' [' + d.note + '] ' + String(raw) + ' (クリックで10進/16進切替)';`
+  + ` const prev = cells[1].textContent;`
+  + ` if (prev !== nextText) {`
+  + `  cells[1].textContent = nextText;`
+  + `  if (prev !== '-' && prev !== '' && cells[1].setAttribute) { cells[1].setAttribute('data-changed', '1'); if (typeof setTimeout === 'function') setTimeout(() => { if (cells[1] && cells[1].removeAttribute) cells[1].removeAttribute('data-changed'); }, 260); }`
+  + ` }`
   + ` if (cells[1].title !== nextTitle) cells[1].title = nextTitle;`
   + `}`
   + `function applyFilter() {`
   + ` if (!tbody) return;`
   + ` const filt = V.query.trim().toLowerCase();`
+  + ` const onlyW = !!V.onlyWatched;`
   + ` const kids = tbody.children;`
   + ` for (let i = 0; i < kids.length; i += 1) {`
   + `  const tr = kids[i];`
   + `  const name = tr.getAttribute('data-name') || '';`
-  + `  tr.setAttribute('data-hidden', (filt !== '' && name.toLowerCase().indexOf(filt) < 0) ? '1' : '0');`
+  + `  const hideSearch = filt !== '' && name.toLowerCase().indexOf(filt) < 0;`
+  + `  const hideUnwatched = onlyW && tr.getAttribute('data-watched') !== '1';`
+  + `  tr.setAttribute('data-hidden', (hideSearch || hideUnwatched) ? '1' : '0');`
   + ` }`
   + `}`
   + `function paintAll() {`
@@ -481,7 +491,11 @@ const VAR_SCRIPT = `var __SEED = __VAR_SEED__;`
   + `const removeBtn = q('[data-testid="var-remove"]');`
   + `if (removeBtn) removeBtn.addEventListener('click', () => removeName(picker ? picker.value : ''));`
   + `if (picker) picker.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') pickVars(); });`
-  + `if (search) search.addEventListener('input', () => { const q2 = search.value || ''; if (q2 === V.query) return; V.query = q2; paintAll(); });`
+  + `V.hexMode = Object.create(null); V.onlyWatched = false;`
+  + `const onlyWatchedChk = q('[data-testid="var-only-watched"]');`
+  + `if (onlyWatchedChk) onlyWatchedChk.addEventListener('change', () => { V.onlyWatched = !!onlyWatchedChk.checked; applyFilter(); });`
+  + `if (search) { search.addEventListener('input', () => { const q2 = search.value || ''; if (q2 === V.query) return; V.query = q2; paintAll(); }); search.addEventListener('keydown', (e) => { if (e && e.key === 'Escape') { search.value = ''; V.query = ''; paintAll(); } }); }`
+  + `if (typeof window.addEventListener === 'function') { window.addEventListener('keydown', (e) => { if (!e || e.key !== '/') return; const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : ''; if (tag === 'INPUT' || tag === 'TEXTAREA') return; if (search && typeof search.focus === 'function') { if (e.preventDefault) e.preventDefault(); search.focus(); } }); }`
   + `if (Array.isArray(__SEED)) for (let i = 0; i < __SEED.length; i += 1) { const n = String(__SEED[i]); if (n !== '' && !V.watched[n]) { V.watched[n] = true; V.order.push(n); } }`
   + `rebuild();`;
 
@@ -504,7 +518,8 @@ export function variablePanelHtml(watched: readonly string[] = []): string {
     + `<button data-testid="var-add" type="button" class="primary" title="入力した変数を監視に追加">追加</button>`
     + `<button data-testid="var-remove" type="button" title="入力した変数を監視から除外">削除</button></div>`
     + `<div class="grp"><span class="lbl">検索</span>`
-    + `<input data-testid="var-search" class="srch" type="text" placeholder="変数を検索" aria-label="変数を検索"></div>`
+    + `<input data-testid="var-search" class="srch" type="text" placeholder="変数を検索 (/)" aria-label="変数を検索">`
+    + `<label class="chk" title="監視中の変数のみ表示"><input data-testid="var-only-watched" type="checkbox">監視中のみ</label></div>`
     + `</div>`
     + `<p data-testid="var-error" class="err msg" role="alert"></p>`
     + `<p data-testid="var-note" class="note msg"></p>`
