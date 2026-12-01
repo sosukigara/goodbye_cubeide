@@ -374,14 +374,18 @@ const VAR_SCRIPT = `var __SEED = __VAR_SEED__;`
   + ` const name = tr.getAttribute('data-name') || '';`
   + ` const cells = tr.children;`
   + ` if (tr.getAttribute('data-group') === '1') {`
-  + `  cells[1].textContent = tr.getAttribute('data-count') + '件';`
-  + `  cells[1].title = name + ' 配下の変数 (行名クリックで絞り込み)';`
+  + `  const gtxt = tr.getAttribute('data-count') + '件';`
+  + `  if (cells[1].textContent !== gtxt) cells[1].textContent = gtxt;`
+  + `  const gtitle = name + ' 配下の変数 (行名クリックで絞り込み)';`
+  + `  if (cells[1].title !== gtitle) cells[1].title = gtitle;`
   + `  return;`
   + ` }`
   + ` const raw = V.last.has(name) ? V.last.get(name) : '';`
   + ` const d = decode(name, raw);`
-  + ` cells[1].textContent = raw === '' ? '-' : d.label;`
-  + ` cells[1].title = name + ' [' + d.note + '] ' + String(raw);`
+  + ` const nextText = raw === '' ? '-' : d.label;`
+  + ` const nextTitle = name + ' [' + d.note + '] ' + String(raw);`
+  + ` if (cells[1].textContent !== nextText) cells[1].textContent = nextText;`
+  + ` if (cells[1].title !== nextTitle) cells[1].title = nextTitle;`
   + `}`
   + `function applyFilter() {`
   + ` if (!tbody) return;`

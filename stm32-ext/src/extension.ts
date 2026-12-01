@@ -2379,7 +2379,16 @@ async function buildProjectFlow(
   });
   mkdirSync(outDirAbs, { recursive: true });
   mkdirSync(join(outDirAbs, "obj"), { recursive: true });
-  writeFileSync(join(outDirAbs, "build.ninja"), ninjaText);
+  const ninjaPath = join(outDirAbs, "build.ninja");
+  let prevNinja: string | undefined;
+  try {
+    prevNinja = readFileSync(ninjaPath, "utf8");
+  } catch {
+    prevNinja = undefined;
+  }
+  if (prevNinja !== ninjaText) {
+    writeFileSync(ninjaPath, ninjaText);
+  }
   const elfPath = join(outDirAbs, `${artifactOf(cfg)}.elf`);
   panel.set({ status: "running", diagnostics: [], elfPath }, true);
   channel.appendLine(`[build] ninja -C ${outDirAbs}`);

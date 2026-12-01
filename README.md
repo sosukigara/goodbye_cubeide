@@ -1,93 +1,84 @@
 # goodbye_cubeide
 
-STM32CubeIDE を使わずに、VSCode だけで STM32 ファームウェアを **ビルド → 書き込み → 変数監視 → グラフ** する拡張機能です。
+Build, flash, live-monitor, and plot STM32 firmware directly inside VS Code — **without STM32CubeIDE**.
 
 ```
-[ VSCode サイドバー ]  プロジェクト → ビルド → 書き込み → 変数 → グラフ → ログ
-[ Python サイドカー  ]  pyOCD で ST-LINK を叩き、DWARF の型で値を解釈
+[ VS Code Sidebar ]  Project -> Build -> Flash -> Live Variables -> Graph -> Log
+[ Python Sidecar  ]  No-halt SWD reads via pyOCD with full DWARF type decoding
 ```
 
-既存の `.cproject` を読むだけなので、コード生成の作り直しもしません。`STM32: 診断` で必要なツールの不足が分かります。
+`goodbye_cubeide` reads your existing `.cproject` as-is, so you never have to re-run or replace CubeMX code generation. Run **`STM32: Diagnose`** from the Command Palette to check for any missing tools.
 
-## 何ができますか
+## Features
 
-| | |
+| Area | Capabilities |
 |---|---|
-| **ビルド** | `.cproject` から `build-ext/build.ninja` を生成して `ninja` を実行。`ccache` 経由、進捗バーと Problems 連携つき |
-| **書き込み** | 確認ダイアログ → 検証付き書き込み。`pyOCD` か `STM32_Programmer_CLI` のどちらでも |
-| **変数監視** | `DebugGlobal` の葉を DWARF の型解釈付きで監視（既定 100Hz、最大 200Hz）。bool / float / enum / 符号付き / bitfield / string |
-| **グラフ** | エディタ領域に開く実パネル。時間窓は 1/5/10/30/60 秒から選択、系列ごとの min/max/enum 名表示、CSV 出力 |
-| **値の書込** | 1/2/4/8 バイト幅。対象は ELF で解決できる変数すべてで `DebugGlobal` の範囲には限らない。毎回 modal 確認と監査ログつき |
-| **CSV** | 監視セッションとグラフが同じ 4 列スキーマ（`timestamp,address,name,value`）で出力 |
+| **Fast Build** | Generates `build-ext/build.ninja` directly from `.cproject` and builds with `ninja` + `ccache`, live progress bar, mtime-preserving incremental updates, and VS Code Problems integration |
+| **Safe Flash** | Confirmation modal + verified flashing via `pyOCD` (default) or `STM32_Programmer_CLI`, with probe-conflict detection |
+| **Live Watch** | No-halt SWD polling of DWARF-typed variables (100 Hz default, up to 200 Hz): `bool`, `float`/`double`, `enum`, signed/unsigned integers, bitfields, and UTF-8 strings |
+| **Oscilloscope Graph** | Dedicated editor-area panel with 1/5/10/30/60s windows, min-max envelope decimation (preserves transients/spikes), hover crosshair readout, freeze/resume, enum step lanes, and CSV export |
+| **Typed Live Write** | 1/2/4/8-byte writes to any ELF-resolved symbol (not limited to `DebugGlobal`), guarded by modal confirmation, width/bounds verification, and audit logging |
+| **Cached DWARF Resolver** | Fast content-fingerprinted disk cache for `elf_resolve.py` with O(log N) CU bisect lookup and selective C++ demangling |
+| **Agent-Ready CLI** | `stm32` CLI (`info`, `ls`, `get`, `set`, `poll`, `flash`, `setup`) emitting strict single-object JSON on stdout |
 
-詳細は **[`stm32-ext/README.md`](stm32-ext/README.md)** にあります。設定一覧・コマンド一覧・トラブルシューティング・書き込みの安全規則はすべてそちらです。
+For complete documentation — settings, commands, CLI reference, write-safety rules, and troubleshooting — see **[stm32-ext/README.md](stm32-ext/README.md)**.
 
-## クイックスタート
+## Quick Start
 
 ```bash
 git clone https://github.com/sosukigara/goodbye_cubeide.git
 cd goodbye_cubeide/stm32-ext
-npm ci
-npm run verify        # typecheck → vitest → pytest → compile
+npm ci --include=dev
+npm run verify        # typecheck -> vitest -> pytest -> compile
 ```
 
-`npm run verify` はビルド成果物の無い clone 直後で green になります。ツールが足りない環境では該当の test が skip されるので、`passed` / `skipped` の行をそのまま読んでください。
+`npm run verify` passes right after a fresh clone (no firmware build artifacts required). Tests requiring optional hardware/toolchain binaries are automatically skipped and reported in the summary.
 
-VSCode に読み込む:
+### Install into VS Code
 
 ```bash
-npm run package       # stm32-ext-<version>.vsix
+npm run package       # builds stm32-ext-<version>.vsix
 code --install-extension stm32-ext-*.vsix
 ```
 
-表示したら `Developer: Reload Window`。
+Then run **`Developer: Reload Window`** in VS Code.
 
-**設定ファイルは触らなくて構いません。** `probe` / `interface` / `resetMode` / `pollHz` は既定値で動きます。
+**No manual configuration required:** `probe`, `interface`, `resetMode`, and `pollHz` work out of the box with their defaults (`ST-LINK` / `SWD` / `connect-under-reset` / `100 Hz`).
 
-## 必要なもの
+## Requirements
 
-拡張機能を **入れるだけ** なら Node.js 18+ と npm だけです。**実機で動かす** には下表のツールが要ります。足りないものは `STM32: 診断` が導入コマンド付きで教えてくれます。
+Only **Node.js 18+** and **npm** are required to build and package the extension. For compiling and running against real hardware, the following tools are used (`STM32: Diagnose` lists exact install commands for anything missing):
 
-| | 必須 | 用途 |
+| Tool | Required | Purpose |
 |---|---|---|
-| Node.js 18+ / npm | ○ | パッケージング |
-| `arm-none-eabi-gcc` | ○ | ファームウェアのコンパイル |
-| `ninja` | ○ | ビルドの実行 |
-| `python3` | ○ | DWARF の型解決と Live 監視のサイドカー |
-| `pyocd` | △ | 書き込みと Live 監視（`pip install --user pyocd`） |
-| `ccache` | △ | ビルドキャッシュ。無くても動きますが遅くなります |
-| `pyelftools` | △ | DWARF の型解決。無いと型情報が付きません（`0x… 型不明` と表示） |
-| ST-LINK | 実機のみ | 接続 |
+| Node.js 18+ / npm | Yes | Extension build & packaging |
+| `arm-none-eabi-gcc` | Yes | Firmware cross-compilation |
+| `ninja` | Yes | Fast parallel builds (auto-installed into extension venv if missing) |
+| `python3` | Yes | DWARF type resolution & live SWD polling sidecar |
+| `pyocd` | Optional | Flashing & live SWD monitoring (auto-installed into extension venv) |
+| `ccache` | Optional | Compiler cache for fast rebuilds |
+| `pyelftools` | Optional | DWARF type decoding (falls back to `nm`/`readelf` without types if absent) |
+| ST-LINK | Hardware only | Target SWD connection |
 
-導入例:
+Example setup on Debian/Ubuntu:
 
 ```bash
 sudo apt install gcc-arm-none-eabi ninja-build python3 ccache python3-pyelftools
-pip install --user pyocd pyelftools
 ```
 
-`pyocd` が無くても **ビルドと型解析は動きます**。表の `△` は「その機能だけ使えない」という意味です。
+> **Note:** Live monitoring uses a dedicated Python/pyOCD sidecar over SWD — **GDB (`arm-none-eabi-gdb`) is not required**.
 
-ソースツリーに `.cproject` があることが前提です。Live 監視は Python サイドカーで、**GDB ではありません**（`arm-none-eabi-gdb` は要りません）。
+## Repository Layout
 
-## リポジトリ構成
-
-| | |
+| Path | Description |
 |---|---|
-| `stm32-ext/` | 拡張機能本体（TypeScript + Python）。`README.md` は詳細仕様 |
-| `stm32-cubeide-alt.md` | 当初の作業計画 |
-| `docs/` | 設計・検証記録 |
-| `LICENSE` | MIT |
+| `stm32-ext/` | VS Code extension & `stm32` CLI (TypeScript + Python). See `stm32-ext/README.md` for full specs |
+| `stm32-cubeide-alt.md` | Original architecture & implementation plan |
+| `docs/` | Design notes, audit reports, and verification logs |
+| `LICENSE` | MIT License |
 
-## ライセンス
+## License & Disclaimer
 
-MIT License（`LICENSE` を参照）。Copyright (c) 2026 so sukigara。
+MIT License (see [LICENSE](LICENSE)). Copyright (c) 2026 so sukigara.
 
-本リポジトリは STM32CubeIDE / STM32CubeMX / STM32CubeProgrammer の
-実行ファイル・ライブラリ・ソース・生成物を**一切同梱していません**。
-ST の各ツールは、利用者が自身の PC にインストール済みの実行ファイルを
-`subprocess` で呼ぶだけで、再配布していません。`.ioc` / `.cproject` は利用者の
-プロジェクト設定として**読むだけ**で、コード生成は再実装していません。
-`STM32` は STMicroelectronics の商標であり、本プロジェクトはその製品ではありません。
-本ソフトウェアは STMicroelectronics によって承認・後援・提供されたものではなく、
-STMicroelectronics と提携関係にもありません。
+This repository does **not** bundle or redistribute any STM32CubeIDE, STM32CubeMX, or STM32CubeProgrammer binaries, libraries, or generated code. External vendor tools installed by the user are invoked only via subprocess, and `.ioc` / `.cproject` files are read-only inputs. `STM32` is a trademark of STMicroelectronics; this project is independent and not affiliated with or endorsed by STMicroelectronics.

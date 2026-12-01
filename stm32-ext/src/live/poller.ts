@@ -121,71 +121,131 @@ export interface LeafMeta {
  * Undecodable input falls back to the raw hex with a "type unknown" note —
  * never a wrong number.
  */
+// Reusable scratch buffers for zero-allocation hot-path value decoding.
+const DECODE_BUF = new ArrayBuffer(8);
+const DECODE_U8 = new Uint8Array(DECODE_BUF);
+const DECODE_DV = new DataView(DECODE_BUF);
+const DECODE_UTF8 = new TextDecoder("utf-8");
+
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;       // '0'..'9'
+  if (code >= 97 && code <= 102) return code - 87;      // 'a'..'f'
+  if (code >= 65 && code <= 70) return code - 55;       // 'A'..'F'
+  return -1;
+}
+
 export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
-  const digits = hex.trim().replace(/^0x/i, "").toLowerCase();
-  if (digits.length === 0 || digits.length % 2 !== 0 || !/^[0-9a-f]+$/.test(digits)) {
+  const trimmed = hex.trim();
+  const start = (trimmed.length >= 2 && trimmed.charCodeAt(0) === 48
+    && (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)) ? 2 : 0;
+  const len = trimmed.length - start;
+  if (len === 0 || (len & 1) !== 0) {
     return String(hex);
   }
+  // Fast validation + optional lowercase normalization only when needed.
+  let hasUpper = false;
+  for (let i = start; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c >= 48 && c <= 57) continue;
+    if (c >= 97 && c <= 102) continue;
+    if (c >= 65 && c <= 70) { hasUpper = true; continue; }
+    return String(hex);
+  }
+  const digits = (start === 0 && !hasUpper) ? trimmed : trimmed.slice(start).toLowerCase();
   if (meta === undefined) {
     return `0x${digits}`;
   }
+
+  // Fast 32-bit integer path avoids BigInt heap allocation for <= 4-byte scalars/bools/bitfields.
+  if (len <= 8) {
+    const kind = meta.kind;
+    if (kind === "bool") {
+      return Number.parseInt(digits, 16) !== 0 ? "true" : "false";
+    }
+    if (kind === "scalar") {
+      const u = Number.parseInt(digits, 16);
+      if (!meta.signed) {
+        return String(u);
+      }
+      const bits = len * 4;
+      const signed = bits === 32 ? (u | 0) : ((u << (32 - bits)) >> (32 - bits));
+      return String(signed);
+    }
+    if (kind === "bitfield") {
+      const width = meta.bitSize ?? len * 4;
+      const at = meta.bitOffset ?? 0;
+      if (width > 0 && width <= 31 && at >= 0 && at + width <= 32) {
+        const u = Number.parseInt(digits, 16) >>> 0;
+        const raw = (u >>> at) & ((1 << width) - 1);
+        const val = meta.signed ? ((raw << (32 - width)) >> (32 - width)) : raw;
+        return String(val);
+      }
+    }
+    if (kind === "float") {
+      if (len !== 8) {
+        return `0x${digits} (型不明)`;
+      }
+      for (let i = 0; i < 4; i++) {
+        const p = len - (i + 1) * 2;
+        DECODE_U8[i] = (hexNibble(digits.charCodeAt(p)) << 4) | hexNibble(digits.charCodeAt(p + 1));
+      }
+      const n = DECODE_DV.getFloat32(0, true);
+      return Number.isFinite(n) ? n.toPrecision(6) : String(hex);
+    }
+  }
+
+  if (meta.kind === "float" || meta.kind === "string") {
+    const byteLen = len >>> 1;
+    if (meta.kind === "float") {
+      if (byteLen !== 4 && byteLen !== 8) {
+        return `0x${digits} (型不明)`;
+      }
+      for (let i = 0; i < byteLen; i++) {
+        const p = len - (i + 1) * 2;
+        DECODE_U8[i] = (hexNibble(digits.charCodeAt(p)) << 4) | hexNibble(digits.charCodeAt(p + 1));
+      }
+      const n = byteLen === 8 ? DECODE_DV.getFloat64(0, true) : DECODE_DV.getFloat32(0, true);
+      return Number.isFinite(n) ? n.toPrecision(6) : String(hex);
+    }
+    const memory = byteLen <= 8 ? DECODE_U8.subarray(0, byteLen) : new Uint8Array(byteLen);
+    let nul = -1;
+    for (let i = 0; i < byteLen; i++) {
+      const p = len - (i + 1) * 2;
+      const b = (hexNibble(digits.charCodeAt(p)) << 4) | hexNibble(digits.charCodeAt(p + 1));
+      memory[i] = b;
+      if (b === 0 && nul < 0) {
+        nul = i;
+      }
+    }
+    return DECODE_UTF8.decode(nul < 0 ? memory : memory.subarray(0, nul));
+  }
+
   const v = BigInt(`0x${digits}`);
   switch (meta.kind) {
     case "bool":
       return v !== 0n ? "true" : "false";
-    case "float":
-    case "string": {
-      // The hex is an integer, so the byte order has to be put back.
-      const memory = new Uint8Array(digits.length / 2);
-      for (let i = 0; i < memory.length; i++) {
-        memory[i] = Number.parseInt(
-          digits.slice(digits.length - (i + 1) * 2, digits.length - i * 2), 16);
-      }
-      if (meta.kind === "string") {
-        const nul = memory.indexOf(0);
-        return new TextDecoder("utf-8").decode(nul < 0 ? memory : memory.subarray(0, nul));
-      }
-      const buf = new ArrayBuffer(memory.length);
-      new Uint8Array(buf).set(memory);
-      const view = new DataView(buf);
-      // Only 4/8-byte widths are IEEE-754 decodable here: a shorter buffer
-      // makes getFloat32 throw (RangeError escapes into the sample path),
-      // and a longer one would decode a wrong number from its first 4 bytes.
-      if (memory.length !== 4 && memory.length !== 8) {
-        return `0x${digits} (型不明)`;
-      }
-      const n = memory.length === 8 ? view.getFloat64(0, true) : view.getFloat32(0, true);
-      return Number.isFinite(n) ? n.toPrecision(6) : String(hex);
-    }
     case "enum": {
-      // DWARF enumerators can be negative (`MODE_STOP = -1`), while the CSV
-      // carries the member's two's-complement bits (`0xff` for a 1-byte enum,
-      // because ARM defaults to -fshort-enums). Comparing the raw BigInts
-      // reported 255 (unknown) for an enumerator the resolver had just named.
-      // Both sides are normalised to the member's unsigned width.
-      const bits = meta.size > 0 ? meta.size * 8 : digits.length * 4;
-      const hit = (meta.enumerators ?? []).find(
-        (e) => BigInt.asUintN(bits, BigInt(e.value)) === v,
-      );
-      if (hit !== undefined) {
-        return hit.name;
+      const bits = meta.size > 0 ? meta.size * 8 : len * 4;
+      const enums = meta.enumerators;
+      if (enums !== undefined) {
+        for (let i = 0; i < enums.length; i++) {
+          const e = enums[i]!;
+          if (BigInt.asUintN(bits, BigInt(e.value)) === v) {
+            return e.name;
+          }
+        }
       }
-      // An unnamed value is shown the way the type would be printed: signed
-      // when the enum's underlying type is signed.
       const shown = meta.signed ? BigInt.asIntN(bits, v) : v;
       return `${shown} (unknown)`;
     }
     case "bitfield": {
-      const width = BigInt(meta.bitSize ?? digits.length * 4);
+      const width = BigInt(meta.bitSize ?? len * 4);
       const at = BigInt(meta.bitOffset ?? 0);
       const raw = (v >> at) & ((1n << width) - 1n);
-      // `int32_t x:9` holding -1 reads back as 511 unless it is sign-extended
-      // at the FIELD width. The graph panel did this and the table did not, so
-      // the same bitfield read -1 on one surface and 511 on the other.
       return (meta.signed ? BigInt.asIntN(Number(width), raw) : raw).toString(10);
     }
     case "scalar":
-      return (meta.signed ? BigInt.asIntN(digits.length * 4, v) : v).toString(10);
+      return (meta.signed ? BigInt.asIntN(len * 4, v) : v).toString(10);
     default:
       return `0x${digits} (型不明)`;
   }

@@ -177,6 +177,19 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  return Number.isFinite(f) ? { plottable: true, v: f, label: String(f) } : { plottable: false, v: 0, label: str }; }`
   + ` const digits = hex[1].length;`
   + ` const size = (meta && typeof meta.size === 'number' && meta.size > 0) ? meta.size : (digits >> 1);`
+  + ` if (digits <= 8 && !(meta && typeof meta.bitSize === 'number' && meta.bitSize > 0)) {`
+  + `  if (kind === 'scalar' && meta) {`
+  + `   const u = parseInt(hex[1], 16);`
+  + `   const n = meta.signed ? (size === 4 ? (u | 0) : ((u << (32 - size * 8)) >> (32 - size * 8))) : u;`
+  + `   return { plottable: true, v: n, label: String(n) };`
+  + `  }`
+  + `  if (kind === 'bool') { const b = parseInt(hex[1], 16) !== 0; return { plottable: true, v: b ? 1 : 0, label: b ? 'true' : 'false' }; }`
+  + `  if (kind === 'float' && size === 4) {`
+  + `   F_DV.setUint32(0, parseInt(hex[1], 16) >>> 0, true);`
+  + `   const f = F_DV.getFloat32(0, true);`
+  + `   return { plottable: true, v: f, label: f.toPrecision(6) };`
+  + `  }`
+  + ` }`
   + ` let big = 0n;`
   + ` try { big = BigInt('0x' + hex[1]); } catch (e) { return { plottable: false, v: 0, label: str }; }`
   // Bitfield before bool/float/enum: a 1-bit bool field inside a word must not
@@ -210,23 +223,25 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `}`
   // Little-endian bytes out of a BigInt: JS bit operators stop at 32 bits, so
   // every byte is extracted with a BigInt shift.
+  + `const F_BUF = new ArrayBuffer(8), F_U8 = new Uint8Array(F_BUF), F_DV = new DataView(F_BUF);`
+  + `const UTF8_DEC = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;`
   + `function bytesOf(big, size) {`
-  + ` const out = new Uint8Array(size);`
+  + ` const out = size <= 8 ? F_U8.subarray(0, size) : new Uint8Array(size);`
   + ` let rest = big;`
   + ` for (let i = 0; i < size; i += 1) { out[i] = Number(rest & 255n); rest = rest >> 8n; }`
   + ` return out;`
   + `}`
   + `function toFloat(big, size) {`
   + ` if (size !== 4 && size !== 8) return null;`
-  + ` const view = new DataView(bytesOf(big, size).buffer);`
-  + ` return size === 4 ? view.getFloat32(0, true) : view.getFloat64(0, true);`
+  + ` bytesOf(big, size);`
+  + ` return size === 4 ? F_DV.getFloat32(0, true) : F_DV.getFloat64(0, true);`
   + `}`
   // 3.4: a char array reads as UTF-8 from the first NUL onwards.
   + `function textOf(big, size) {`
   + ` const b = bytesOf(big, size);`
   + ` let end = b.length;`
   + ` for (let i = 0; i < b.length; i += 1) { if (b[i] === 0) { end = i; break; } }`
-  + ` const s = new TextDecoder('utf-8').decode(b.subarray(0, end));`
+  + ` const s = UTF8_DEC ? UTF8_DEC.decode(b.subarray(0, end)) : '';`
   + ` return s === '' ? '(空)' : s;`
   + `}`
   + `function lowerBound(pts, t) { let lo = 0, hi = pts.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid].t < t) lo = mid + 1; else hi = mid; } return lo; }`
@@ -235,7 +250,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` if (s) return s;`
   + ` const meta = G.types.get(name) || null;`
   + ` s = { name: name, color: PALETTE[G.order.length % PALETTE.length], visible: true, kind: kindOf(meta), meta: meta,`
-  + `  pts: [], min: 0, max: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
+  + `  pts: [], mono: true, min: 0, max: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
   + ` G.series.set(name, s);`
   + ` G.order.push(name);`
   + ` return s;`
@@ -270,6 +285,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` const t = Date.parse(sm.timestamp);`
   + ` if (!d.plottable && s.kind !== 'enum') return;`
   + ` if (!(t > 0)) return;`
+  + ` if (s.pts.length > 0 && t < s.pts[s.pts.length - 1].t) s.mono = false;`
   + ` s.pts.push({ t: t, v: d.v });`
   + ` if (!s.dirty) {`
   + `  if (!s.hasRange) { s.min = d.v; s.max = d.v; s.hasRange = true; }`
@@ -323,7 +339,15 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` for (let i = 0; i < vis.length; i += 1) {`
   + `  const s = vis[i];`
   + `  if (s.kind !== 'enum') { ensureRange(s); if (s.hasRange) { if (s.min < lo) lo = s.min; if (s.max > hi) hi = s.max; } }`
-  + `  for (let k = 0; k < s.pts.length; k += 1) { const p = s.pts[k]; if (p.t > xLast) xLast = p.t; if (p.t < xFirst) xFirst = p.t; }`
+  + `  const nPts = s.pts.length;`
+  + `  if (nPts > 0) {`
+  + `   if (s.mono) {`
+  + `    const t0 = s.pts[0].t, t1 = s.pts[nPts - 1].t;`
+  + `    if (t0 < xFirst) xFirst = t0; if (t1 > xLast) xLast = t1;`
+  + `   } else {`
+  + `    for (let k = 0; k < nPts; k += 1) { const p = s.pts[k]; if (p.t > xLast) xLast = p.t; if (p.t < xFirst) xFirst = p.t; }`
+  + `   }`
+  + `  }`
   + ` }`
   + ` if (!Number.isFinite(xLast)) { xLast = 0; xFirst = 0; }`
   + ` const x0 = xFirst < xLast - G.windowMs ? xLast - G.windowMs : xFirst;`
@@ -363,20 +387,40 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  let k = lowerBound(pts, x0);`
   + `  const count = pts.length - k;`
   + `  if (count < 1) continue;`
-  + `  const stride = count > plotW * 2 ? Math.ceil(count / Math.max(64, plotW * 2)) : 1;`
   + `  ctx.strokeStyle = s.color;`
   + `  ctx.lineWidth = 1.5;`
   + `  ctx.beginPath();`
   + `  let started = false;`
-  + `  for (; k < pts.length; k += stride) {`
-  + `   const p = pts[k];`
-  + `   const x = xOf(p.t), y = clamp(yOf(p.v), plotTop, plotBottom);`
-  + `   if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);`
+  + `  if (count <= plotW * 2) {`
+  + `   for (; k < pts.length; k += 1) {`
+  + `    const p = pts[k];`
+  + `    const x = xOf(p.t), y = clamp(yOf(p.v), plotTop, plotBottom);`
+  + `    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);`
+  + `   }`
+  + `  } else {`
+  + `   const buckets = Math.max(64, Math.floor(plotW));`
+  + `   const stepIdx = count / buckets;`
+  + `   const innerStep = stepIdx > 8 ? Math.floor(stepIdx / 4) : 1;`
+  + `   for (let b = 0; b < buckets; b += 1) {`
+  + `    const bStart = k + Math.floor(b * stepIdx);`
+  + `    const bEnd = Math.min(pts.length, k + Math.floor((b + 1) * stepIdx));`
+  + `    if (bStart >= bEnd) continue;`
+  + `    let minP = pts[bStart], maxP = pts[bStart];`
+  + `    for (let j = bStart + innerStep; j < bEnd; j += innerStep) {`
+  + `     const pj = pts[j];`
+  + `     if (pj.v < minP.v) minP = pj;`
+  + `     if (pj.v > maxP.v) maxP = pj;`
+  + `    }`
+  + `    const pA = minP.t <= maxP.t ? minP : maxP;`
+  + `    const pB = minP.t <= maxP.t ? maxP : minP;`
+  + `    const xA = xOf(pA.t), yA = clamp(yOf(pA.v), plotTop, plotBottom);`
+  + `    if (!started) { ctx.moveTo(xA, yA); started = true; } else ctx.lineTo(xA, yA);`
+  + `    if (pB !== pA) { ctx.lineTo(xOf(pB.t), clamp(yOf(pB.v), plotTop, plotBottom)); }`
+  + `   }`
+  + `   const lastP = pts[pts.length - 1];`
+  + `   if (started) ctx.lineTo(xOf(lastP.t), clamp(yOf(lastP.v), plotTop, plotBottom));`
   + `  }`
-  + `  if (started) {`
-  + `   if (stride > 1) { const p = pts[pts.length - 1]; ctx.lineTo(xOf(p.t), clamp(yOf(p.v), plotTop, plotBottom)); }`
-  + `   ctx.stroke();`
-  + `  }`
+  + `  if (started) ctx.stroke();`
   + ` }`
   // Enum series get their own lane under the numeric plot: a step line keyed to
   // the enumerator ordinal with the current name written at the right edge.
@@ -394,20 +438,60 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  ctx.strokeStyle = s.color;`
   + `  ctx.lineWidth = 1.5;`
   + `  ctx.beginPath();`
-  + `  let py = null, started = false;`
-  + `  for (let k = 0; k < s.pts.length; k += 1) {`
+  + `  let py = null, started = false, lastX = 0;`
+  + `  const eStart = s.mono ? lowerBound(s.pts, x0) : 0;`
+  + `  for (let k = eStart; k < s.pts.length; k += 1) {`
   + `   const p = s.pts[k];`
   + `   if (p.t < x0) continue;`
   + `   const x = xOf(p.t), y = clamp(yOrd(p.v), top, bot);`
-  + `   if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, py); ctx.lineTo(x, y); }`
-  + `   py = y;`
+  + `   lastX = x;`
+  + `   if (!started) { ctx.moveTo(x, y); started = true; py = y; }`
+  + `   else if (y !== py) { ctx.lineTo(x, py); ctx.lineTo(x, y); py = y; }`
   + `  }`
-  + `  if (started) ctx.stroke();`
+  + `  if (started && py !== null) { ctx.lineTo(lastX, py); ctx.stroke(); }`
   + `  ctx.restore();`
   + `  ctx.textAlign = 'right';`
   + `  ctx.fillStyle = s.color;`
   + `  ctx.fillText(s.lastLabel, plotRight, top + 6, plotW * 0.4);`
   + `  ctx.textAlign = 'left';`
+  + ` }`
+  + ` if (G.hoverX !== null && G.hoverX >= plotLeft && G.hoverX <= plotRight && vis.length > 0 && spanX > 0) {`
+  + `  const hx = Math.round(G.hoverX) + 0.5;`
+  + `  ctx.save();`
+  + `  ctx.strokeStyle = AXIS_TEXT;`
+  + `  ctx.globalAlpha = 0.45;`
+  + `  ctx.lineWidth = 1;`
+  + `  ctx.beginPath(); ctx.moveTo(hx, plotTop); ctx.lineTo(hx, plotBottom); ctx.stroke();`
+  + `  ctx.globalAlpha = 1;`
+  + `  const ht = x0 + ((G.hoverX - plotLeft) / plotW) * spanX;`
+  + `  const backSec = Math.max(0, (xLast - ht) / 1000);`
+  + `  const tipLines = ['t = -' + backSec.toFixed(2) + 's'];`
+  + `  const tipColors = [AXIS_TEXT];`
+  + `  for (let i = 0; i < nums.length && tipLines.length < 10; i += 1) {`
+  + `   const s = nums[i];`
+  + `   if (!s.pts.length) continue;`
+  + `   const idx = Math.min(s.pts.length - 1, lowerBound(s.pts, ht));`
+  + `   const pt = s.pts[idx];`
+  + `   const py = clamp(yOf(pt.v), plotTop, plotBottom);`
+  + `   ctx.fillStyle = s.color;`
+  + `   ctx.beginPath(); ctx.arc(xOf(pt.t), py, 3, 0, Math.PI * 2); ctx.fill();`
+  + `   tipLines.push(s.name + ': ' + fmtValue(pt.v, s.kind));`
+  + `   tipColors.push(s.color);`
+  + `  }`
+  + `  const boxW = Math.min(plotW - 12, 240);`
+  + `  const boxH = tipLines.length * 15 + 10;`
+  + `  const boxX = (hx + 10 + boxW <= plotRight) ? hx + 10 : Math.max(plotLeft + 4, hx - 10 - boxW);`
+  + `  const boxY = plotTop + 6;`
+  + `  ctx.fillStyle = 'rgba(24,24,28,0.88)';`
+  + `  ctx.fillRect(boxX, boxY, boxW, boxH);`
+  + `  ctx.strokeStyle = GRID;`
+  + `  ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW, boxH);`
+  + `  ctx.textAlign = 'left';`
+  + `  for (let i = 0; i < tipLines.length; i += 1) {`
+  + `   ctx.fillStyle = tipColors[i];`
+  + `   ctx.fillText(tipLines[i], boxX + 8, boxY + 12 + i * 15, boxW - 16);`
+  + `  }`
+  + `  ctx.restore();`
   + ` }`
   + ` if (vis.length === 0) {`
   + `  ctx.fillStyle = AXIS_TEXT;`
@@ -627,6 +711,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // The host forwards only the plotted series (GraphPanelProvider.pushSamples
   // filters), so any other name that still arrives is ignored by ingest().
   + ` if (k === 'live-sample' && Array.isArray(m.samples)) {`
+  + `  if (G.frozen) return;`
   + `  for (let i = 0; i < m.samples.length; i += 1) ingest(m.samples[i]);`
   + `  scheduleReadout();`
   + `  schedule();`
@@ -647,6 +732,13 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `q('[data-testid="graph-remove"]').addEventListener('click', () => remove(picker ? picker.value : ''));`
   + `q('[data-testid="graph-clear"]').addEventListener('click', removeAll);`
   + `q('[data-testid="graph-download-csv"]').addEventListener('click', downloadCsv);`
+  + `G.frozen = false; G.hoverX = null;`
+  + `const freezeBtn = q('[data-testid="graph-freeze"]');`
+  + `if (freezeBtn) freezeBtn.addEventListener('click', () => { G.frozen = !G.frozen; freezeBtn.textContent = G.frozen ? '再開' : '一時停止'; note(G.frozen ? '波形を一時停止中' : '波形を再開しました'); schedule(); });`
+  + `if (canvas && typeof canvas.addEventListener === 'function') {`
+  + ` canvas.addEventListener('mousemove', (e) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null; if (!r || !e) return; G.hoverX = e.clientX - r.left; schedule(); });`
+  + ` canvas.addEventListener('mouseleave', () => { if (G.hoverX !== null) { G.hoverX = null; schedule(); } });`
+  + `}`
   + `if (picker) picker.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') pickVars(); });`
   + `if (winSel) winSel.addEventListener('change', () => setWindow(parseInt(winSel.value, 10)));`
   + `if (Array.isArray(__SEED)) for (let i = 0; i < __SEED.length; i += 1) seriesFor(String(__SEED[i]));`
@@ -681,6 +773,7 @@ export function graphPanelHtml(selected: readonly string[] = []): string {
     + GRAPH_WINDOW_OPTIONS.map((ms) =>
       `<option value="${ms}"${ms === DEFAULT_WINDOW_MS ? " selected" : ""}>${ms / 1000}s</option>`).join("")
     + `</select>`
+    + `<button data-testid="graph-freeze" type="button" title="波形描画を一時停止 / 再開">一時停止</button>`
     + `<button data-testid="graph-download-csv" type="button" title="表示中の系列をCSVで保存">CSV保存</button></div>`
     + `<span data-testid="graph-y-unit" class="note"></span></div>`
     + `<p data-testid="graph-error" class="err msg" role="alert"></p>`

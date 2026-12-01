@@ -92,6 +92,12 @@ MAX_MEMBER_SIZE = 16
 # window still fits in one transfer batch.
 MAX_BLOCK_SPAN = 4096
 
+# Max gap (bytes) between consecutive watched leaves to still coalesce into a single
+# block transfer. Measured on ST-LINK/V2: one transaction's fixed overhead (~0.50ms)
+# equals ~8 extra words (~0.06ms/word = 32 bytes), so gaps wider than 32 bytes are
+# cheaper as two separate transactions than reading unused padding words.
+MAX_BLOCK_GAP = 32
+
 # Attach retry. Bounded, so a wedged ST-LINK surfaces as an error instead of an endless wait.
 ATTACH_RETRIES = 3
 ATTACH_BACKOFF_S = 1.0
@@ -605,9 +611,19 @@ def csv_rotation_limit(hz, n_leaves):
     return min(max(CSV_MAX_ROWS, want), CSV_MAX_ROWS_CAP)
 
 
+_stamp_cache_sec = -1
+_stamp_cache_prefix = ""
+
+
 def default_stamp():
-    return (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-            + f".{int((time.time() % 1) * 1000):03d}")
+    """Fast UTC ISO-8601 millisecond stamp, caching the 1-second strftime prefix."""
+    global _stamp_cache_sec, _stamp_cache_prefix
+    now = time.time()
+    sec = int(now)
+    if sec != _stamp_cache_sec:
+        _stamp_cache_sec = sec
+        _stamp_cache_prefix = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(sec))
+    return f"{_stamp_cache_prefix}.{int((now - sec) * 1000):03d}"
 
 
 def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=None,
@@ -616,7 +632,8 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
     """Run the poll loop. Returns (tracker, guard). Test-injectable clock."""
     clock = clock or time.monotonic
     sleeper = sleeper or time.sleep
-    stamp = stamp or default_stamp
+    custom_stamp = stamp is not None
+    stamp_fn = stamp or default_stamp
     open_stream = open_stream or open
     guard = DoubleReadGuard()
     tracker = DropTracker(hz)
@@ -631,38 +648,36 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
         w["base"] = w["addr"] - (w["addr"] % AP_TRANSFER_BYTES)
         w["head"] = w["addr"] - w["base"]
 
-    # Block-read plan, measured on the real probe (ST-LINK/V2, target STM32G474):
+    # Cost-aware block-read plan, measured on ST-LINK/V2 (STM32G474):
     #   1 word via read32        0.562 ms
     #   8 words as 8 read32      4.509 ms
     #   6 words as one block     0.825 ms
     #   52 words as one block    3.774 ms
-    # A block transfer costs about an eighth per word, because it batches the DAP
-    # transfers instead of re-establishing one per word. So the unit that matters
-    # is not "is this leaf 4-byte aligned" but "how many words cover this group of
-    # leaves": twenty-five one-byte bools read individually cost 14.0 ms per tick
-    # and missed a 10 ms budget 100% of the time, while the same twenty-five leaves
-    # cost 0.8 ms as one 6-word block.
+    # Coalesce adjacent leaves when the gap is <= MAX_BLOCK_GAP (32B = 8 words, the
+    # break-even point vs. a new USB transaction) and total span <= MAX_BLOCK_SPAN.
     groups = []
     for w in sorted(watch, key=lambda x: (x["base"], x["addr"])):
         need = w["base"] + len(w["steps"]) * AP_TRANSFER_BYTES
-        if groups and need - groups[-1]["base"] <= MAX_BLOCK_SPAN:
+        if (groups
+                and w["base"] - groups[-1]["end"] <= MAX_BLOCK_GAP
+                and need - groups[-1]["base"] <= MAX_BLOCK_SPAN):
             groups[-1]["members"].append(w)
             groups[-1]["end"] = max(groups[-1]["end"], need)
         else:
             groups.append({"base": w["base"], "end": need, "members": [w]})
     # One leaf alone is cheaper as a single read32 than as a block call.
     block_groups = [g for g in groups if len(g["members"]) > 1 and hasattr(probe, "read_block")]
-    served = {id(w) for g in block_groups for w in g["members"]}
-    group_of = {}
-    for g in block_groups:
+    block_specs = [(g["base"], (g["end"] - g["base"]) // AP_TRANSFER_BYTES) for g in block_groups]
+    group_idx_of = {}
+    for gi, g in enumerate(block_groups):
         for w in g["members"]:
-            group_of[id(w)] = g
-    individual = sum(1 for w in watch if id(w) not in served)
+            group_idx_of[id(w)] = (gi, (w["base"] - g["base"]) // AP_TRANSFER_BYTES)
+    individual = len(watch) - len(group_idx_of)
     reread = sum(1 for w in watch if not w["atomic"])
     addrs = [w["addr"] for w in watch]
     span = f"{max(addrs) - min(addrs)}B" if addrs else "0B"
     if block_groups:
-        words = sum((g["end"] - g["base"]) // AP_TRANSFER_BYTES for g in block_groups)
+        words = sum(n for _, n in block_specs)
         print(f"live_poll: {len(watch)} leaves @ {hz}Hz, span {span}: {len(block_groups)} "
               f"block transaction(s) covering {len(watch) - individual} leaves "
               f"({words} words), {individual} read individually, {reread} re-read for tears")
@@ -670,11 +685,31 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
         print(f"live_poll: {len(watch)} leaves @ {hz}Hz, span {span}: per-member reads "
               f"(no group worth a block), {reread} re-read for tears")
 
+    # Precompile flat per-leaf tuples to eliminate dict lookups & format overhead in hot loop.
+    # Tuple layout: (group_idx, word_off, head_bits, need_words, size, mask, hex_w, atomic, addr, row_prefix)
+    compiled = []
+    for w in watch:
+        gi_off = group_idx_of.get(id(w))
+        gi = gi_off[0] if gi_off is not None else -1
+        word_off = gi_off[1] if gi_off is not None else 0
+        size = w["size"]
+        head = w["head"]
+        need_words = len(w["steps"])
+        mask = (1 << (size * 8)) - 1
+        row_prefix = f",{w['address']},{w['name']},0x"
+        compiled.append((gi, word_off, head * 8, need_words, size, mask, size * 2,
+                         w["atomic"], w["addr"], row_prefix))
+
+    header_line = ",".join(CSV_HEADER) + "\n"
+    n_blocks = len(block_specs)
+    block_words = [None] * n_blocks
+    read_block_fn = getattr(probe, "read_block", None)
+    drain_emit = emit_write or (lambda _r: None)
+
     f = open_stream(out_path, "w", newline="", encoding="utf-8")
     try:
         # lineterminator="\n": acceptance is `head -1 | grep -x timestamp,...`
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(CSV_HEADER)
+        f.write(header_line)
         rows_in_file = 0
         max_rows = csv_rotation_limit(hz, len(watch))
         # The host tails this file: the header has to be visible before the first tick.
@@ -683,44 +718,50 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
             tick_start = clock()
             if write_queue is not None:
                 # Writes run here, not on the stdin thread, so every access to
-                # the pyOCD target stays on this one thread. Each request
-                # carries the extent the host resolved for its own target;
-                # there is no shared DebugGlobal fence to pass in.
-                live_write.drain(write_queue, probe, emit_write or (lambda _r: None))
+                # the pyOCD target stays on this one thread.
+                live_write.drain(write_queue, probe, drain_emit)
             # One block transfer per group of leaves, then each member's own bytes
             # are sliced out of the words that covered it.
-            cache = {}
-            for g in block_groups:
-                n = (g["end"] - g["base"]) // AP_TRANSFER_BYTES
+            for gi in range(n_blocks):
+                b_base, b_words = block_specs[gi]
                 try:
-                    cache[id(g)] = probe.read_block(g["base"], n)
+                    block_words[gi] = read_block_fn(b_base, b_words)
                 except Exception as e:  # noqa: BLE001 - keep polling individually
-                    err(f"block read failed at 0x{g['base']:08x} ({e}); "
+                    err(f"block read failed at 0x{b_base:08x} ({e}); "
                         f"falling back to individual reads for that group")
-                    cache[id(g)] = None
-            for w in watch:
-                group = group_of.get(id(w))
-                words = cache.get(id(group)) if group is not None else None
+                    block_words[gi] = None
+            tick_ts = None if custom_stamp else stamp_fn()
+            lines = []
+            append_line = lines.append
+            for (gi, word_off, head_bits, need_words, size, mask, hex_w,
+                 atomic, addr, row_prefix) in compiled:
+                words = block_words[gi] if gi >= 0 else None
                 if words is not None:
-                    value = member_from_words(
-                        words, (w["base"] - group["base"]) // AP_TRANSFER_BYTES,
-                        w["head"], w["size"])
+                    if need_words == 1:
+                        value = ((int(words[word_off]) & 0xFFFFFFFF) >> head_bits) & mask
+                    else:
+                        raw = 0
+                        for i in range(need_words):
+                            raw |= (int(words[word_off + i]) & 0xFFFFFFFF) << (32 * i)
+                        value = (raw >> head_bits) & mask
                 else:
-                    value = read_member(probe, w["addr"], w["size"])
-                if w["atomic"]:
+                    value = read_member(probe, addr, size)
+                if atomic:
                     # One covering word: the value cannot be half-updated, so a second
                     # read would prove nothing and double the bus traffic.
                     guard.accept()
-                elif not guard.check(value, read_member(probe, w["addr"], w["size"])):
+                elif not guard.check(value, read_member(probe, addr, size)):
                     continue  # the firmware changed it mid-read: dropped and counted
-                writer.writerow([stamp(), w["address"], w["name"],
-                                 format_value(value, w["size"])])
-                rows_in_file += 1
+                ts = stamp_fn() if custom_stamp else tick_ts
+                append_line(f"{ts}{row_prefix}{value & mask:0{hex_w}x}\n")
+            if lines:
+                f.write("".join(lines))
+                rows_in_file += len(lines)
             if rows_in_file >= max_rows:
                 f.flush()
                 f.seek(0)
                 f.truncate()
-                writer.writerow(CSV_HEADER)
+                f.write(header_line)
                 print(f"live_poll: CSV rotated at {rows_in_file} rows "
                       f"({len(watch)} leaves @ {hz}Hz; limit {max_rows})")
                 rows_in_file = 0

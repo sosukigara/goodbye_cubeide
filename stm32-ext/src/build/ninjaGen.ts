@@ -71,21 +71,26 @@ export function discoverSources(projectRoot: string, sourceEntries: readonly str
   const sources: DiscoveredSource[] = [];
   const warnings: string[] = [];
   const visit = (dirAbs: string): void => {
-    let names: string[];
+    let entries;
     try {
-      names = readdirSync(dirAbs).sort();
+      entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      );
     } catch {
       warnings.push(`discoverSources: cannot read directory "${dirAbs}"; skipped`);
       return;
     }
-    for (const name of names) {
+    for (const dirent of entries) {
+      const name = dirent.name;
       const abs = join(dirAbs, name);
-      let isDir = false;
-      try {
-        isDir = statSync(abs).isDirectory();
-      } catch {
-        warnings.push(`discoverSources: cannot stat "${abs}"; skipped`);
-        continue;
+      let isDir = dirent.isDirectory();
+      if (!isDir && dirent.isSymbolicLink()) {
+        try {
+          isDir = statSync(abs).isDirectory();
+        } catch {
+          warnings.push(`discoverSources: cannot stat "${abs}"; skipped`);
+          continue;
+        }
       }
       if (isDir) {
         visit(abs);

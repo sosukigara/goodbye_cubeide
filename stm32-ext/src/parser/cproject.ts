@@ -15,8 +15,15 @@ function decodeEntities(s: string): string {
     .replace(/&amp;/g, "&");
 }
 
+const ATTR_RE_CACHE = new Map<string, RegExp>();
+
 function attr(tag: string, name: string): string | undefined {
-  const m = new RegExp(`${name}="([^"]*)"`).exec(tag);
+  let re = ATTR_RE_CACHE.get(name);
+  if (re === undefined) {
+    re = new RegExp(`${name}="([^"]*)"`);
+    ATTR_RE_CACHE.set(name, re);
+  }
+  const m = re.exec(tag);
   return m?.[1] === undefined ? undefined : decodeEntities(m[1]);
 }
 
@@ -40,25 +47,54 @@ function configName(openTag: string): string {
   return attr(openTag, "name") ?? "";
 }
 
-/** All <option> elements whose superClass contains `needle` (full bodies, children included). */
-function optionsBySuperClass(block: string, needle: string): string[] {
-  const out: string[] = [];
-  const open = new RegExp("<option\\b[^>]*>", "g");
+interface IndexedOption {
+  readonly superClass: string;
+  readonly openTag: string;
+  readonly full: string;
+}
+
+/** Single-pass extraction of all <option> elements in a configuration block. */
+function extractAllOptions(block: string): IndexedOption[] {
+  const out: IndexedOption[] = [];
+  const open = /<option\b[^>]*>/g;
   let m: RegExpExecArray | null;
   while ((m = open.exec(block)) !== null) {
     const openTag = m[0] ?? "";
     const start = (m.index ?? 0) + openTag.length;
     let full: string;
-    if (/\/>$/.test(openTag)) {
-      full = openTag; // self-closed, no children
+    if (openTag.endsWith("/>")) {
+      full = openTag;
     } else {
       const close = block.indexOf("</option>", start);
       full = close < 0 ? openTag : (openTag + block.slice(start, close + "</option>".length));
       open.lastIndex = close < 0 ? start : close + "</option>".length;
     }
-    const sc = attr(openTag, "superClass") ?? "";
-    if (sc.includes(needle)) {
-      out.push(full);
+    const superClass = attr(openTag, "superClass") ?? "";
+    out.push({ superClass, openTag, full });
+  }
+  return out;
+}
+
+let lastBlockStr = "";
+let lastBlockOptions: readonly IndexedOption[] = [];
+
+function getBlockOptions(block: string): readonly IndexedOption[] {
+  if (block === lastBlockStr) {
+    return lastBlockOptions;
+  }
+  lastBlockStr = block;
+  lastBlockOptions = extractAllOptions(block);
+  return lastBlockOptions;
+}
+
+/** All <option> elements whose superClass contains `needle` (full bodies, children included). */
+function optionsBySuperClass(block: string, needle: string): string[] {
+  const all = getBlockOptions(block);
+  const out: string[] = [];
+  for (let i = 0; i < all.length; i++) {
+    const item = all[i]!;
+    if (item.superClass.includes(needle)) {
+      out.push(item.full);
     }
   }
   return out;

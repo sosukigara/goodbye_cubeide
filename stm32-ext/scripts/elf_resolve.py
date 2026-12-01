@@ -48,11 +48,15 @@ Three `size` meanings coexist; do not conflate them:
 
 Only stdlib + optional pyelftools. Never touches firmware sources.
 """
+import bisect
+import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
 
 # Curated default watch list: stable, high-signal DebugGlobal leaves.
 # (The full struct has 324 leaves; --all-members lists every one of them,
@@ -892,7 +896,7 @@ def _py_linkage(die):
         return None
 
 
-def _py_root_from_debug_variable(dwarf, collect=False):
+def _py_root_from_debug_variable(dwarf, collect=False, struct_name=STRUCT_NAME):
     """Root struct DIE from the `debug` variable's own DW_AT_type.
 
     Same rule as _variable_root, over pyelftools DIEs: only
@@ -900,21 +904,28 @@ def _py_root_from_debug_variable(dwarf, collect=False):
     With collect, every variable DIE is also recorded as (linkage, name,
     absolute type ref) in the same single pass, and the scan runs to the
     end instead of returning at the first struct match.
+
+    Also captures the first matching `struct_name` DW_TAG_structure_type DIE
+    in the same single pass so the fallback never has to re-walk every CU.
     """
     actual = None
     found = None
+    struct_fallback = None
     variables = [] if collect else None
     for cu in dwarf.iter_CUs():
         for die in cu.iter_DIEs():
-            if die.tag != "DW_TAG_variable":
+            tag = die.tag
+            if tag == "DW_TAG_structure_type":
+                if struct_fallback is None and found is None and _die_name(die) == struct_name:
+                    struct_fallback = die
                 continue
+            if tag != "DW_TAG_variable":
+                continue
+            name = _die_name(die)
+            ref = _py_type_ref(die) if (collect or name == "debug") else None
             if collect:
-                variables.append((_py_linkage(die), _die_name(die),
-                                  _py_type_ref(die)))
-            if _die_name(die) != "debug":
-                continue
-            ref = _py_type_ref(die)
-            if ref is None:
+                variables.append((_py_linkage(die), name, ref))
+            if name != "debug" or ref is None:
                 continue
             try:
                 target = cu.get_DIE_from_refaddr(ref)
@@ -937,15 +948,17 @@ def _py_root_from_debug_variable(dwarf, collect=False):
                 actual = _die_name(peeled) or peeled.tag
             if peeled is not None and peeled.tag in CONTAINER_TAGS:
                 if not collect:
-                    return peeled, actual, variables
+                    return peeled, actual, variables, struct_fallback
                 if found is None:
                     found = peeled
     if found is not None:
-        return found, actual, variables
-    return None, actual, variables
+        return found, actual, variables, struct_fallback
+    return None, actual, variables, struct_fallback
 
 
-def _model_from_root_die(root_die, actual, struct_name, dwarf):
+def _model_from_root_die(root_die, actual, struct_name, dwarf, struct_fallback=None):
+    if root_die is None:
+        root_die = struct_fallback
     if root_die is None:
         for cu in dwarf.iter_CUs():
             for die in cu.iter_DIEs():
@@ -979,8 +992,10 @@ def pyelftools_model(elffile, struct_name=STRUCT_NAME):
     actual type when neither yields a struct/union DIE.
     """
     dwarf = elffile.get_dwarf_info()
-    root_die, actual, _ = _py_root_from_debug_variable(dwarf)
-    return _model_from_root_die(root_die, actual, struct_name, dwarf)
+    root_die, actual, _, struct_fallback = _py_root_from_debug_variable(
+        dwarf, struct_name=struct_name)
+    return _model_from_root_die(
+        root_die, actual, struct_name, dwarf, struct_fallback=struct_fallback)
 
 
 def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
@@ -1014,8 +1029,9 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                 # symbol is absent (catalog-only resolution). The tree model
                 # below still raises for a present-but-unresolvable `debug`.
                 dwarf = elffile.get_dwarf_info()
-                root_die, actual, variables = \
-                    _py_root_from_debug_variable(dwarf, collect=True)
+                root_die, actual, variables, struct_fallback = \
+                    _py_root_from_debug_variable(
+                        dwarf, collect=True, struct_name=struct_name)
                 by_linkage, by_name = {}, {}
                 for linkage, name, ref in variables:
                     if linkage and linkage not in by_linkage:
@@ -1036,7 +1052,7 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                         "catalog": catalog, "backend": "pyelftools",
                     }
                 model = _model_from_root_die(root_die, actual, struct_name,
-                                             dwarf)
+                                             dwarf, struct_fallback=struct_fallback)
                 return {
                     "stripped": False, "base": base, "size": size,
                     "has_debug_info": has_di, "model": model,
@@ -1096,7 +1112,10 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
     nodes = []
     current = None
     for raw in p.stdout.splitlines():
-        m = _DIE_RE.match(raw)
+        if "Abbrev Number:" in raw:
+            m = _DIE_RE.match(raw)
+        else:
+            m = None
         if m:
             depth, off, tag = int(m.group(1)), int(m.group(2), 16), m.group(4)
             if tag is None:
@@ -1112,7 +1131,7 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
             }
             nodes.append(current)
             continue
-        if current is None:
+        if current is None or "DW_AT_" not in raw:
             continue
         m = _ATTR_RE.search(raw)
         if not m:
@@ -1178,6 +1197,103 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
 # ---------------------------------------------------------------------------
 
 
+_CACHE_SCHEMA_VERSION = 1
+_CACHE_MAX_ENTRIES = 64
+
+
+def _elf_cache_dir():
+    env_dir = os.environ.get("STM32_ELF_CACHE_DIR")
+    if env_dir:
+        return env_dir
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "stm32-ext", "elf_resolve")
+
+
+def _elf_fingerprint(elf):
+    """Fast content fingerprint (size + mtime_ns + head/mid/tail BLAKE2b)."""
+    st = os.stat(elf)
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+    with open(elf, "rb") as f:
+        h.update(f.read(8192))
+        if st.st_size > 16384:
+            f.seek(st.st_size // 2)
+            h.update(f.read(4096))
+        if st.st_size > 8192:
+            f.seek(max(0, st.st_size - 8192))
+            h.update(f.read(8192))
+    return h.hexdigest()
+
+
+def _pyelftools_available():
+    try:
+        import elftools.elf.elffile  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _cache_path(elf, prefix, struct_name, want_catalog):
+    if os.environ.get("STM32_ELF_NO_CACHE") == "1":
+        return None
+    try:
+        fp = _elf_fingerprint(elf)
+    except OSError:
+        return None
+    backend_tag = "pyelftools" if _pyelftools_available() else "fallback"
+    key_src = (
+        f"v{_CACHE_SCHEMA_VERSION}|{fp}|{os.path.realpath(elf)}|"
+        f"{prefix}|{struct_name}|{int(bool(want_catalog))}|{backend_tag}"
+    )
+    key = hashlib.blake2b(key_src.encode("utf-8"), digest_size=16).hexdigest()
+    return os.path.join(_elf_cache_dir(), f"{key}.json")
+
+
+def _load_cache(path, elf):
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("has_debug_info") is True:
+            data["elf"] = elf
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_cache(path, payload):
+    if not path:
+        return
+    try:
+        d = os.path.dirname(path)
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, separators=(",", ":"))
+        os.replace(tmp, path)
+        # Bound cache directory size best-effort
+        try:
+            entries = [
+                os.path.join(d, name)
+                for name in os.listdir(d)
+                if name.endswith(".json")
+            ]
+            if len(entries) > _CACHE_MAX_ENTRIES:
+                entries.sort(key=lambda p: os.path.getmtime(p))
+                for stale in entries[:-_CACHE_MAX_ENTRIES]:
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
 def resolve(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
             want_catalog=False):
     """Resolve the DebugGlobal window and its whole type tree.
@@ -1188,6 +1304,17 @@ def resolve(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
     MissingDebug for the two conditions that must be reported explicitly.
     With want_catalog, "catalog" carries {"roots", "flats", "skipped"}.
     """
+    cpath = _cache_path(elf, prefix, struct_name, want_catalog)
+    cached = _load_cache(cpath, elf)
+    if cached is not None:
+        return cached
+    out = _resolve_uncached(elf, prefix, struct_name, want_catalog)
+    _save_cache(cpath, out)
+    return out
+
+
+def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
+                      want_catalog=False):
     result = pyelftools_backend(elf, struct_name, want_catalog, prefix)
     if result is not None and not result.get("stripped") \
             and not result.get("missing"):
@@ -1322,39 +1449,49 @@ def _py_candidates(elffile):
     symtab = elffile.get_section_by_name(".symtab")
     if symtab is None:
         return []
+    # Precompute RAM section indices once (O(1) per symbol instead of repeated get_section).
+    ram_shndxs = set()
+    for idx, sec in enumerate(elffile.iter_sections()):
+        if _is_ram_section(sec["sh_flags"] & SHF_WRITE, sec.name):
+            ram_shndxs.add(idx)
+    if not ram_shndxs:
+        return []
     out = []
     for sym in symtab.iter_symbols():
-        if not sym.name:
-            continue
         entry = sym.entry
-        if entry["st_info"]["type"] != "STT_OBJECT":
-            continue
         if entry["st_size"] <= 0:
             continue
+        if entry["st_info"]["type"] != "STT_OBJECT":
+            continue
         shndx = entry["st_shndx"]
-        if not isinstance(shndx, int):
+        if shndx not in ram_shndxs:
             continue
-        try:
-            sec = elffile.get_section(shndx)
-        except Exception:
+        name = sym.name
+        if not name:
             continue
-        if sec is None:
-            continue
-        if not _is_ram_section(sec["sh_flags"] & SHF_WRITE, sec.name):
-            continue
-        out.append((sym.name, entry["st_value"], entry["st_size"]))
+        out.append((name, entry["st_value"], entry["st_size"]))
     return out
 
 
 def _catalog_model(dwarf):
-    """DwarfModel resolving across every CU, for catalog type lookups."""
+    """DwarfModel resolving across every CU, using O(log C) bisect lookup."""
     by_off = {}
+    cu_entries = []
+    for cu in dwarf.iter_CUs():
+        cu_entries.append((cu.cu_offset, cu.cu_offset + cu.size, cu))
+    cu_entries.sort(key=lambda item: item[0])
+    cu_starts = [item[0] for item in cu_entries]
 
     def lookup(ref):
         node = by_off.get(ref)
         if node is not None:
             return node
         try:
+            idx = bisect.bisect_right(cu_starts, ref) - 1
+            if idx >= 0:
+                start, end, cu = cu_entries[idx]
+                if start <= ref < end:
+                    return _py_convert(cu.get_DIE_from_refaddr(ref), by_off)
             return _py_convert(dwarf.get_DIE_from_refaddr(ref), by_off)
         except Exception:
             return None
@@ -1363,11 +1500,18 @@ def _catalog_model(dwarf):
 
 
 def _demangle_map(names, prefix="arm-none-eabi-"):
-    """Mangled -> qualified display name; identity when c++filt is missing."""
+    """Mangled -> qualified display name; identity when c++filt is missing.
+
+    Only Itanium C++ mangled names (starting with '_Z') are sent to c++filt;
+    plain C symbols skip the subprocess entirely.
+    """
     identity = {n: n for n in names}
     if not names:
         return identity
-    blob = "\n".join(names) + "\n"
+    mangled = [n for n in names if n.startswith("_Z")]
+    if not mangled:
+        return identity
+    blob = "\n".join(mangled) + "\n"
     for exe in ("%sc++filt" % prefix, "c++filt"):
         try:
             p = subprocess.run([exe], input=blob,
@@ -1377,9 +1521,12 @@ def _demangle_map(names, prefix="arm-none-eabi-"):
         if p.returncode != 0:
             continue
         lines = p.stdout.splitlines()
-        if len(lines) != len(names):
+        if len(lines) != len(mangled):
             continue
-        return {n: (d or n) for n, d in zip(names, lines)}
+        for n, d in zip(mangled, lines):
+            if d:
+                identity[n] = d
+        return identity
     return identity
 
 

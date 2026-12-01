@@ -303,31 +303,46 @@ export function exitCodeReason(code: number): string | undefined {
  * Malformed rows are skipped, never thrown. Returns samples + next offset.
  */
 export function readNewSamples(csv: string, fromLine: number): { samples: LiveSample[]; nextLine: number } {
-  const endsNewline = csv.endsWith("\n");
-  const lines = csv.split("\n");
-  if (endsNewline && lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
   const samples: LiveSample[] = [];
+  const startLine = Math.max(1, fromLine);
   let nextLine = fromLine;
-  for (let i = Math.max(1, fromLine); i < lines.length; i++) {
-    const line = (lines[i] ?? "").replace(/\r$/, "");
-    if (i === lines.length - 1 && !endsNewline) {
-      break; // partial final line: re-read it next call
+  let lineIdx = 0;
+  let pos = 0;
+  const totalLen = csv.length;
+
+  while (pos < totalLen) {
+    const nl = csv.indexOf("\n", pos);
+    if (nl < 0) {
+      // Partial final line (no trailing newline): hold back for next read.
+      break;
     }
-    nextLine = i + 1;
-    if (line.trim() === "") {
-      continue;
+    if (lineIdx >= startLine) {
+      let end = nl;
+      if (end > pos && csv.charCodeAt(end - 1) === 13) {
+        end -= 1; // strip trailing \r
+      }
+      nextLine = lineIdx + 1;
+      if (end > pos) {
+        const c1 = csv.indexOf(",", pos);
+        if (c1 > pos && c1 < end) {
+          const c2 = csv.indexOf(",", c1 + 1);
+          if (c2 > c1 + 1 && c2 < end) {
+            const c3 = csv.indexOf(",", c2 + 1);
+            if (c3 > c2 + 1 && c3 <= end && csv.indexOf(",", c3 + 1) < 0 || (c3 > c2 + 1 && c3 <= end && csv.indexOf(",", c3 + 1) >= end)) {
+              const timestamp = csv.slice(pos, c1);
+              const address = csv.slice(c1 + 1, c2);
+              const name = csv.slice(c2 + 1, c3);
+              const value = csv.slice(c3 + 1, end);
+              if (timestamp && address && name) {
+                samples.push({ timestamp, address, name, value });
+              }
+            }
+          }
+        }
+      }
     }
-    const parts = line.split(",");
-    if (parts.length !== 4) {
-      continue;
-    }
-    const [timestamp, address, name, value] = parts as [string, string, string, string];
-    if (!timestamp || !address || !name || value === undefined) {
-      continue;
-    }
-    samples.push({ timestamp, address, name, value });
+    lineIdx += 1;
+    pos = nl + 1;
   }
   return { samples, nextLine };
 }

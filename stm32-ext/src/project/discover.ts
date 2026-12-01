@@ -33,25 +33,28 @@ export function discoverProjects(rootDir: string): DiscoveredProject[] {
   if (existsSync(join(rootDir, ".cproject"))) {
     return [{ name: basename(rootDir), dir: rootDir }];
   }
-  let entries: string[];
+  let entries;
   try {
-    entries = readdirSync(rootDir);
+    entries = readdirSync(rootDir, { withFileTypes: true });
   } catch {
     return [];
   }
   const found: DiscoveredProject[] = [];
-  for (const entry of entries) {
+  for (const dirent of entries) {
+    const entry = dirent.name;
     if (SKIP_DIRS.has(entry)) {
       continue;
     }
     const full = join(rootDir, entry);
-    let st;
-    try {
-      st = statSync(full);
-    } catch {
-      continue;
+    let isDir = dirent.isDirectory();
+    if (!isDir && dirent.isSymbolicLink()) {
+      try {
+        isDir = statSync(full).isDirectory();
+      } catch {
+        continue;
+      }
     }
-    if (!st.isDirectory()) {
+    if (!isDir) {
       continue;
     }
     if (existsSync(join(full, ".cproject"))) {
