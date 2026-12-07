@@ -705,6 +705,9 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
     block_words = [None] * n_blocks
     read_block_fn = getattr(probe, "read_block", None)
     drain_emit = emit_write or (lambda _r: None)
+    guard_accept = guard.accept
+    guard_check = guard.check
+    read_mem = read_member
 
     f = open_stream(out_path, "w", newline="", encoding="utf-8")
     try:
@@ -714,6 +717,7 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
         max_rows = csv_rotation_limit(hz, len(watch))
         # The host tails this file: the header has to be visible before the first tick.
         f.flush()
+        next_tick = clock() + period
         while clock() < deadline:
             tick_start = clock()
             if write_queue is not None:
@@ -745,15 +749,15 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
                             raw |= (int(words[word_off + i]) & 0xFFFFFFFF) << (32 * i)
                         value = (raw >> head_bits) & mask
                 else:
-                    value = read_member(probe, addr, size)
+                    value = read_mem(probe, addr, size)
                 if atomic:
                     # One covering word: the value cannot be half-updated, so a second
                     # read would prove nothing and double the bus traffic.
-                    guard.accept()
-                elif not guard.check(value, read_member(probe, addr, size)):
+                    guard_accept()
+                elif not guard_check(value, read_mem(probe, addr, size)):
                     continue  # the firmware changed it mid-read: dropped and counted
                 ts = stamp_fn() if custom_stamp else tick_ts
-                append_line(f"{ts}{row_prefix}{value & mask:0{hex_w}x}\n")
+                append_line(f"{ts}{row_prefix}{value:0{hex_w}x}\n")
             if lines:
                 f.write("".join(lines))
                 rows_in_file += len(lines)
@@ -768,12 +772,19 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
             # Without this the rows sit in an 8KB buffer and the host sees them in bunches
             # of up to 145 rows / 145ms.
             f.flush()
-            elapsed = clock() - tick_start
+            now = clock()
+            elapsed = now - tick_start
             # A tick counts as collected iff the full scan fit in its slot;
             # overruns still logged rows but count as drops for the G12 budget.
             tracker.tick(got=elapsed < period)
             if elapsed < period:
-                sleeper(period - elapsed)
+                # Phase-locked deadline scheduling prevents cumulative OS sleep-overshoot drift.
+                wait = next_tick - now
+                if wait > 0:
+                    sleeper(wait)
+                next_tick += period
+            else:
+                next_tick = now + period
     finally:
         f.close()
     return tracker, guard

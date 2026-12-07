@@ -25,16 +25,20 @@ const DEFAULT_DELAY_MS = 50;
 export class WatchBatcher {
   private readonly pending = new Map<string, boolean>();
   private timer: NodeJS.Timeout | undefined;
+  private disposed = false;
   private readonly delayMs: number;
   private readonly sink: (add: readonly string[], remove: readonly string[]) => void;
 
   constructor(options: WatchBatcherOptions) {
     this.sink = options.sink;
-    this.delayMs = options.delayMs ?? DEFAULT_DELAY_MS;
+    this.delayMs = Math.max(0, options.delayMs ?? DEFAULT_DELAY_MS);
   }
 
   /** Record one name's final intent and (re)arm the flush. */
   push(name: string, add: boolean): void {
+    if (this.disposed) {
+      return;
+    }
     const n = name.trim();
     if (n === "") {
       return;
@@ -52,7 +56,7 @@ export class WatchBatcher {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    if (this.pending.size === 0) {
+    if (this.disposed || this.pending.size === 0) {
       return;
     }
     const add: string[] = [];
@@ -66,6 +70,7 @@ export class WatchBatcher {
 
   /** Drop pending work without emitting it (panel teardown). */
   dispose(): void {
+    this.disposed = true;
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;

@@ -56,7 +56,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 
 # Curated default watch list: stable, high-signal DebugGlobal leaves.
 # (The full struct has 324 leaves; --all-members lists every one of them,
@@ -112,6 +111,7 @@ def _is_signed_encoding(enc):
     """
     return enc in (DW_ATE_SIGNED, DW_ATE_SIGNED_CHAR)
 
+
 WRAPPER_TAGS = (
     "DW_TAG_typedef",
     "DW_TAG_const_type",
@@ -120,15 +120,37 @@ WRAPPER_TAGS = (
     "DW_TAG_atomic_type",
     "DW_TAG_immutable_type",
 )
-CONTAINER_TAGS = ("DW_TAG_structure_type", "DW_TAG_union_type")
-INTERESTING_TAGS = (
-    "DW_TAG_member",
+CONTAINER_TAGS = (
     "DW_TAG_structure_type",
     "DW_TAG_union_type",
+    "DW_TAG_class_type",
+)
+INTERESTING_TAGS = (
+    "DW_TAG_member",
+    "DW_TAG_inheritance",
+    "DW_TAG_structure_type",
+    "DW_TAG_union_type",
+    "DW_TAG_class_type",
     "DW_TAG_array_type",
     "DW_TAG_subrange_type",
     "DW_TAG_enumerator",
 )
+
+# Frozensets for O(1) hot-path membership checks.
+_WRAPPER_TAGS = frozenset(WRAPPER_TAGS)
+_QUALIFIER_TAGS = frozenset(t for t in WRAPPER_TAGS if t != "DW_TAG_typedef")
+_CONTAINER_TAGS = frozenset(CONTAINER_TAGS)
+_INTERESTING_TAGS = frozenset(INTERESTING_TAGS)
+_FUNCTION_SCOPE_TAGS = frozenset((
+    "DW_TAG_subprogram",
+    "DW_TAG_inlined_subroutine",
+    "DW_TAG_lexical_block",
+))
+_STRUCT_FALLBACK_TAGS = frozenset((
+    "DW_TAG_structure_type",
+    "DW_TAG_class_type",
+))
+_MISSING = object()
 
 
 class StripError(RuntimeError):
@@ -157,13 +179,14 @@ def nm_symbols(elf, prefix):
     syms = {}
     for line in p.stdout.splitlines():
         parts = line.split()
-        if len(parts) == 4:
+        n = len(parts)
+        if n == 4:
             addr, size, typ, name = parts
             try:
                 syms[name] = (int(addr, 16), int(size, 16), typ)
             except ValueError:
                 continue
-        elif len(parts) == 3:
+        elif n == 3:
             addr, typ, name = parts
             try:
                 syms[name] = (int(addr, 16), 0, typ)
@@ -185,7 +208,8 @@ def has_debug_info(elf, prefix):
 # Nodes are plain dicts, so the pyelftools adapter and the readelf text
 # parser produce identical trees and the walker below is written once:
 #   tag, name, type, loc, byte_size, encoding, bit_size, data_bit_offset,
-#   bit_offset, upper_bound, count, const_value, children
+#   bit_offset, upper_bound, lower_bound, count, const_value,
+#   declaration, external, specification, abstract_origin, children
 # `type` is always a CU-global .debug_info offset (ref_addr form included).
 # ---------------------------------------------------------------------------
 
@@ -198,12 +222,25 @@ class DwarfModel:
     pure tree walk cannot build a complete offset map up front.
     """
 
+    __slots__ = (
+        "root",
+        "_lookup",
+        "_peel_cache",
+        "_display_cache",
+        "_type_info_cache",
+        "catalog_variables",
+    )
+
     def __init__(self, root, lookup):
         self.root = root
         self._lookup = lookup
+        self._peel_cache = {}
+        self._display_cache = {}
+        self._type_info_cache = {}
+        self.catalog_variables = ({}, {})
 
     def resolve(self, ref):
-        if ref is None or not isinstance(ref, int):
+        if ref is None or not isinstance(ref, int) or isinstance(ref, bool):
             return None
         return self._lookup(ref)
 
@@ -214,12 +251,62 @@ def peel(model, node, limit=16):
     Required for size/signedness: `uint32_t` is a DW_TAG_typedef whose own
     DW_AT_byte_size is 0 in this firmware.
     """
+    if node is None:
+        return None
+    if node.get("tag") not in _WRAPPER_TAGS:
+        return node
+    cache = getattr(model, "_peel_cache", None)
+    key = id(node)
+    if cache is not None and limit == 16 and key in cache:
+        return cache[key]
+    cur = node
     seen = 0
-    while (node is not None and node.get("tag") in WRAPPER_TAGS
+    while (cur is not None and cur.get("tag") in _WRAPPER_TAGS
+           and seen < limit):
+        cur = model.resolve(cur.get("type"))
+        seen += 1
+    if cache is not None and limit == 16:
+        cache[key] = cur
+    return cur
+
+
+def _peel_qualifiers(model, node, limit=16):
+    """Descend through const/volatile/restrict/atomic wrappers, stopping at typedef."""
+    seen = 0
+    while (node is not None and node.get("tag") in _QUALIFIER_TAGS
            and seen < limit):
         node = model.resolve(node.get("type"))
         seen += 1
     return node
+
+
+def _resolve_var_attrs(node, lookup, limit=4):
+    """Fill missing name/linkage/type from DW_AT_specification / DW_AT_abstract_origin."""
+    name = node.get("name")
+    linkage = node.get("linkage")
+    ref = node.get("type")
+    if name is not None and ref is not None and linkage is not None:
+        return name, linkage, ref
+    cur = node
+    for _ in range(limit):
+        origin_ref = cur.get("specification")
+        if origin_ref is None:
+            origin_ref = cur.get("abstract_origin")
+        if not isinstance(origin_ref, int) or isinstance(origin_ref, bool):
+            break
+        origin = lookup(origin_ref)
+        if origin is None or origin is cur:
+            break
+        if name is None:
+            name = origin.get("name")
+        if linkage is None:
+            linkage = origin.get("linkage")
+        if ref is None:
+            ref = origin.get("type")
+        if name is not None and ref is not None and linkage is not None:
+            break
+        cur = origin
+    return name, linkage, ref
 
 
 def _variable_root(nodes, lookup):
@@ -228,21 +315,24 @@ def _variable_root(nodes, lookup):
     Only DW_TAG_variable candidates count: a member or a type may share
     the name `debug`. Returns (root, actual); actual names the peeled
     type so the failure message can say what was really found.
+    Prefers complete (non-declaration) container DIEs and non-local variables.
     """
     actual = None
+    best = None
+    best_rank = -1  # 0=local/decl, 1=local/complete, 2=global/decl, 3=global/complete
     for node in nodes:
         if node.get("tag") != "DW_TAG_variable":
             continue
-        if node.get("name") != "debug":
+        vname, _linkage, ref = _resolve_var_attrs(node, lookup)
+        if vname != "debug":
             continue
-        ref = node.get("type")
         if not isinstance(ref, int) or isinstance(ref, bool):
             continue
         target = lookup(ref)
         if target is None:
             continue
         peeled, seen = target, 0
-        while (peeled is not None and peeled.get("tag") in WRAPPER_TAGS
+        while (peeled is not None and peeled.get("tag") in _WRAPPER_TAGS
                and seen < 16):
             nxt = peeled.get("type")
             if not isinstance(nxt, int) or isinstance(nxt, bool):
@@ -252,9 +342,16 @@ def _variable_root(nodes, lookup):
             seen += 1
         if actual is None and peeled is not None:
             actual = peeled.get("name") or peeled.get("tag")
-        if peeled is not None and peeled.get("tag") in CONTAINER_TAGS:
-            return peeled, actual
-    return None, actual
+        if peeled is not None and peeled.get("tag") in _CONTAINER_TAGS:
+            is_global = not node.get("is_local", False)
+            is_complete = not peeled.get("declaration", False)
+            rank = (2 if is_global else 0) + (1 if is_complete else 0)
+            if rank > best_rank:
+                best = peeled
+                best_rank = rank
+                if rank == 3:
+                    return best, actual
+    return best, actual
 
 
 def _no_root_message(actual, struct_name):
@@ -277,12 +374,14 @@ def _subrange_count(node):
     if node.get("count") is not None:
         return max(0, _int(node, "count"))
     if node.get("upper_bound") is not None:
-        return max(0, _int(node, "upper_bound") + 1)
+        ub = _int(node, "upper_bound")
+        lb = _int(node, "lower_bound") if node.get("lower_bound") is not None else 0
+        return max(0, ub - lb + 1)
     return 0
 
 
 def _array_dims(model, array_node):
-    dims = [_subrange_count(c) for c in array_node.get("children") or []
+    dims = [_subrange_count(c) for c in array_node.get("children") or ()
             if c.get("tag") == "DW_TAG_subrange_type"]
     if dims:
         return dims
@@ -297,25 +396,57 @@ def _display_type(model, declared):
     """C type name of a member's declared type; a typedef keeps its name."""
     if declared is None:
         return "?"
-    if declared.get("tag") == "DW_TAG_typedef" and declared.get("name"):
-        return declared["name"]
+    cache = getattr(model, "_display_cache", None)
+    key = id(declared)
+    if cache is not None and key in cache:
+        return cache[key]
+    res = _display_type_uncached(model, declared)
+    if cache is not None:
+        cache[key] = res
+    return res
+
+
+def _display_type_uncached(model, declared):
+    # Preserve typedef names even when wrapped in const/volatile/etc.
+    unqual = _peel_qualifiers(model, declared)
+    if unqual is not None and unqual.get("tag") == "DW_TAG_typedef" and unqual.get("name"):
+        return unqual["name"]
     core = peel(model, declared)
     if core is None:
         return declared.get("name") or "?"
     tag = core.get("tag")
     if tag == "DW_TAG_array_type":
-        elem = _display_type(model, model.resolve(core.get("type")))
-        return elem + "".join("[%d]" % d for d in _array_dims(model, core))
+        # Collect nested anonymous array DIEs outer-first so int[2][3] never
+        # renders backwards as int[3][2], while stopping at typedef'd arrays.
+        dims = list(_array_dims(model, core))
+        cur_decl = model.resolve(core.get("type"))
+        seen = 0
+        while cur_decl is not None and seen < 16:
+            cur_unqual = _peel_qualifiers(model, cur_decl)
+            if (cur_unqual is not None
+                    and cur_unqual.get("tag") == "DW_TAG_typedef"
+                    and cur_unqual.get("name")):
+                break
+            cur_core = peel(model, cur_decl)
+            if cur_core is None or cur_core.get("tag") != "DW_TAG_array_type":
+                break
+            dims.extend(_array_dims(model, cur_core))
+            cur_decl = model.resolve(cur_core.get("type"))
+            seen += 1
+        elem = _display_type(model, cur_decl)
+        return elem + "".join("[%d]" % d for d in dims)
     if tag == "DW_TAG_pointer_type":
         inner = _display_type(model, model.resolve(core.get("type")))
         return f"{inner} *"
     if tag == "DW_TAG_enumeration_type":
         return "enum %s" % (core.get("name") or "<anonymous>")
-    if tag in CONTAINER_TAGS:
+    if tag in _CONTAINER_TAGS:
         if core.get("name"):
             return core["name"]
         if tag == "DW_TAG_union_type":
             return "union <anonymous>"
+        if tag == "DW_TAG_class_type":
+            return "class <anonymous>"
         return "struct <anonymous>"
     return core.get("name") or tag or "?"
 
@@ -326,15 +457,20 @@ def _is_char_array_element(node):
             and node.get("name") == "char")
 
 
-def _enumerators(model, enum_node):
+def _enumerators(model, enum_node, signed=False, byte_size=0):
     out = []
-    for child in enum_node.get("children") or []:
+    sign_bit = (1 << (8 * byte_size - 1)) if (signed and byte_size in (1, 2, 4, 8)) else 0
+    modulus = (1 << (8 * byte_size)) if sign_bit else 0
+    for child in enum_node.get("children") or ():
         if child.get("tag") != "DW_TAG_enumerator":
             continue
         name = child.get("name")
         if name is None:
             continue
-        out.append({"name": name, "value": _int(child, "const_value")})
+        val = _int(child, "const_value")
+        if sign_bit and sign_bit <= val < modulus:
+            val -= modulus
+        out.append({"name": name, "value": val})
     return out
 
 
@@ -347,6 +483,19 @@ def _type_info(model, declared):
     a typedef); size/signedness always come from the DW_TAG_base_type at
     the END of the typedef chain.
     """
+    cache = getattr(model, "_type_info_cache", None)
+    if declared is not None and cache is not None:
+        key = id(declared)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        info = _type_info_uncached(model, declared)
+        cache[key] = info
+        return info
+    return _type_info_uncached(model, declared)
+
+
+def _type_info_uncached(model, declared):
     core = peel(model, declared)
     info = {
         "type": _display_type(model, declared),
@@ -361,26 +510,32 @@ def _type_info(model, declared):
         return info
     tag = core.get("tag")
 
-    if tag in CONTAINER_TAGS:
+    if tag in _CONTAINER_TAGS:
         info["kind"] = "struct"
         info["size"] = _leaf_size(core)
         info["container"] = core
         return info
 
     if tag == "DW_TAG_array_type":
+        dims = _array_dims(model, core)
         count = 1
-        for d in _array_dims(model, core):
+        for d in dims:
             count *= d
-        elem = peel(model, model.resolve(core.get("type")))
-        if _is_char_array_element(elem):
-            # NUL-terminated text is a value: poll it as a string leaf.
+        elem_declared = model.resolve(core.get("type"))
+        elem = peel(model, elem_declared)
+        if len(dims) == 1 and _is_char_array_element(elem):
+            # 1D NUL-terminated text is a value: poll it as a string leaf.
             info["kind"] = "string"
             info["size"] = count
             info["length"] = count
             return info
-        # Other arrays are containers (spec 3.1): browsable, never polled.
+        # Other arrays (including multi-dim char[M][N]) are containers (spec 3.1):
+        # browsable, never polled as a single scalar.
         info["kind"] = "array"
-        info["size"] = count * _leaf_size(elem)
+        elem_size = _leaf_size(elem)
+        if elem_size <= 0 and elem_declared is not None and elem is not core:
+            elem_size = _type_info(model, elem_declared)["size"]
+        info["size"] = count * elem_size
         if info["size"] <= 0:
             # Missing/zero DW_AT_byte_size anywhere in the chain: fall back
             # to the array DIE's own span, else keep 0 rather than guessing.
@@ -397,10 +552,21 @@ def _type_info(model, declared):
         enc = core.get("encoding")
         if enc is None:
             enc = base.get("encoding") if base is not None else None
+        size = _leaf_size(core) or _leaf_size(base)
+        if enc is not None:
+            signed = _is_signed_encoding(enc)
+        else:
+            # DWARF2 C enums often omit both DW_AT_encoding and DW_AT_type;
+            # infer signedness if any enumerator is negative.
+            signed = any(
+                _int(c, "const_value") < 0
+                for c in (core.get("children") or ())
+                if c.get("tag") == "DW_TAG_enumerator"
+            )
         info["kind"] = "enum"
-        info["size"] = _leaf_size(core) or _leaf_size(base)
-        info["signed"] = _is_signed_encoding(enc)
-        info["enumerators"] = _enumerators(model, core)
+        info["size"] = size
+        info["signed"] = signed
+        info["enumerators"] = _enumerators(model, core, signed=signed, byte_size=size)
         return info
 
     if tag == "DW_TAG_base_type":
@@ -507,7 +673,7 @@ def _innermost_declared(model, array_node):
 
 
 def _flat_array_children(model, dims, strides, path, off_abs, base, leaves,
-                         ultimate_declared, ultimate_info):
+                         ultimate_declared, ultimate_info, seen_containers=None):
     """Children for a flat dimension list; intermediates are array groups."""
     children = []
     base_display = _display_type(model, ultimate_declared)
@@ -523,7 +689,7 @@ def _flat_array_children(model, dims, strides, path, off_abs, base, leaves,
                 # bitfield re-anchoring and offsets thread through untouched.
                 entry["children"] = _walk_members(
                     model, ultimate_info["container"], elem_path, elem_off,
-                    base, leaves)
+                    base, leaves, seen_containers=seen_containers)
             else:
                 entry["children"] = []
                 leaves.append(_leaf_entry(elem_path, elem_off, entry))
@@ -546,12 +712,14 @@ def _flat_array_children(model, dims, strides, path, off_abs, base, leaves,
             entry = _node_entry(segment, elem_path, elem_off, base, row_info)
             entry["children"] = _flat_array_children(
                 model, remaining, strides[1:], elem_path, elem_off, base,
-                leaves, ultimate_declared, ultimate_info)
+                leaves, ultimate_declared, ultimate_info,
+                seen_containers=seen_containers)
             children.append(entry)
     return children
 
 
-def _array_elem_entries(model, array_node, path, off_abs, base, leaves):
+def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
+                        seen_containers=None):
     """Expand one array DIE into per-element child nodes.
 
     Sibling of _walk_members: the member walker calls here when an array
@@ -571,6 +739,28 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves):
     if total <= 0:
         return []
     elem_declared = model.resolve(array_node.get("type"))
+    elem_core = peel(model, elem_declared)
+    # Multi-dim plain char array (e.g. char names[3][16]): treat the innermost
+    # dimension as a string leaf so each row is a watchable string of length N.
+    if len(dims) > 1 and _is_char_array_element(elem_core):
+        str_len = dims[-1]
+        outer_dims = dims[:-1]
+        str_info = {
+            "type": f"char[{str_len}]",
+            "size": str_len,
+            "signed": False,
+            "kind": "string",
+            "enumerators": None,
+            "length": str_len,
+            "container": None,
+        }
+        outer_strides = _array_strides(array_node, dims, {"size": 1})[:-1]
+        if any(s <= 0 for s in outer_strides):
+            return []
+        return _flat_array_children(
+            model, outer_dims, outer_strides, path, off_abs, base, leaves,
+            elem_declared, str_info, seen_containers=seen_containers)
+
     elem_info = _type_info(model, elem_declared)
     strides = _array_strides(array_node, dims, elem_info)
     if any(s <= 0 for s in strides):
@@ -589,14 +779,15 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves):
                                     elem_info)
                 entry["size"] = strides[0]
                 entry["children"] = _array_elem_entries(
-                    model, inner, elem_path, elem_off, base, leaves)
+                    model, inner, elem_path, elem_off, base, leaves,
+                    seen_containers=seen_containers)
                 children.append(entry)
             return children
         # Flat outer dims on top of a nested inner array: expand the outer
         # prefix flatly, each prefix cell rooting one inner expansion.
         inner_dims = _array_dims(model, inner)
         ultimate = _innermost_declared(model, array_node)
-        ultimate_info = _type_info(model, ultimate)
+        base_display = _display_type(model, ultimate)
 
         def _outer(depth, cur_path, cur_off):
             kids = []
@@ -609,11 +800,11 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves):
                                         elem_info)
                     entry["size"] = strides[depth]
                     entry["children"] = _array_elem_entries(
-                        model, inner, elem_path, elem_off, base, leaves)
+                        model, inner, elem_path, elem_off, base, leaves,
+                        seen_containers=seen_containers)
                     kids.append(entry)
                 else:
                     tail = dims[depth + 1:] + list(inner_dims)
-                    base_display = _display_type(model, ultimate)
                     count = 1
                     for d in tail:
                         count *= d
@@ -632,14 +823,9 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves):
             return kids
 
         return _outer(0, path, off_abs)
-    ultimate = elem_declared
-    if len(dims) > 1:
-        # Flat multi-dim DIE: the immediate element already is the innermost
-        # scalar/struct, so expand every dimension here with row groups.
-        ultimate = elem_declared
-    ultimate_info = _type_info(model, ultimate)
     return _flat_array_children(model, dims, strides, path, off_abs, base,
-                                leaves, ultimate, ultimate_info)
+                                leaves, elem_declared, elem_info,
+                                seen_containers=seen_containers)
 
 
 def _member_offset(member):
@@ -692,24 +878,62 @@ def _leaf_entry(path, offset, entry):
     return leaf
 
 
-def _walk_members(model, node, path, off_abs, base, leaves):
-    """Children of one struct/union node; leaves appended in order.
+def _walk_members(model, node, path, off_abs, base, leaves,
+                  seen_containers=None):
+    """Children of one struct/union/class node; leaves appended in order.
 
     Shared by build_tree (the `debug` window) and the --catalog roots, so
     there is exactly one DIE-walking implementation for nested members.
     """
+    node_id = id(node)
+    if seen_containers is None:
+        seen_containers = {node_id}
+    else:
+        if node_id in seen_containers:
+            return []
+        seen_containers = seen_containers | {node_id}
+
     children = []
-    members = [c for c in node.get("children") or []
-               if c.get("tag") == "DW_TAG_member"]
-    for index, member in enumerate(members):
+    raw_children = node.get("children") or ()
+    is_union = node.get("tag") == "DW_TAG_union_type"
+
+    # C++ base-class subobjects (DW_TAG_inheritance): walk inherited members
+    # at their base offset before direct members.
+    for child in raw_children:
+        if child.get("tag") != "DW_TAG_inheritance":
+            continue
+        base_core = peel(model, model.resolve(child.get("type")))
+        if base_core is None or base_core.get("tag") not in _CONTAINER_TAGS:
+            continue
+        inh_loc = _member_offset(child)
+        if inh_loc is None:
+            inh_loc = 0
+        children.extend(_walk_members(
+            model, base_core, path, off_abs + inh_loc, base, leaves,
+            seen_containers=seen_containers))
+
+    member_idx = 0
+    for member in raw_children:
+        if member.get("tag") != "DW_TAG_member":
+            continue
+        index = member_idx
+        member_idx += 1
         segment = member.get("name")
         if segment is None:
             segment = str(index)
         bits = _bitfield_of(member)
+        if bits is not None and bits[0] <= 0:
+            # Zero-width alignment bitfield (e.g. `unsigned : 0;`): not readable.
+            continue
         loc = _member_offset(member)
         if loc is None and bits is not None:
             # DWARF3+ bitfield: the location lives inside the bit offset.
             loc = bits[1] // 8
+        if loc is None and is_union and not member.get("declaration") \
+                and not member.get("external"):
+            # DWARF omits DW_AT_data_member_location on union members because
+            # every non-static union member starts at byte offset 0.
+            loc = 0
         if loc is None:
             continue  # static/external member: not addressable in RAM
         if bits is not None:
@@ -733,11 +957,11 @@ def _walk_members(model, node, path, off_abs, base, leaves):
             # out here. The array node stays a group and never joins leaves.
             entry["children"] = _array_elem_entries(
                 model, info["container"], child_path, child_off, base,
-                leaves)
+                leaves, seen_containers=seen_containers)
         elif info["container"] is not None:
-            entry["children"] = _walk_members(model, info["container"],
-                                              child_path, child_off,
-                                              base, leaves)
+            entry["children"] = _walk_members(
+                model, info["container"], child_path, child_off, base, leaves,
+                seen_containers=seen_containers)
         else:
             entry["children"] = []
             leaves.append(_leaf_entry(child_path, child_off, entry))
@@ -774,88 +998,168 @@ def build_tree(model, base, root_name="debug"):
 # ---------------------------------------------------------------------------
 
 
-def _die_name(die):
-    try:
-        a = die.attributes.get("DW_AT_name")
-        if a is None:
+class _CuIndex:
+    """O(log C) CU bisect lookup + shared converted-DIE cache across a DWARF."""
+
+    __slots__ = ("_dwarf", "_cu_entries", "_cu_starts", "by_off")
+
+    def __init__(self, dwarf):
+        self._dwarf = dwarf
+        entries = []
+        for cu in dwarf.iter_CUs():
+            entries.append((cu.cu_offset, cu.cu_offset + cu.size, cu))
+        entries.sort(key=lambda item: item[0])
+        self._cu_entries = entries
+        self._cu_starts = [item[0] for item in entries]
+        self.by_off = {}
+
+    def get_die(self, ref):
+        if ref is None or not isinstance(ref, int) or isinstance(ref, bool):
             return None
-        v = a.value
-        return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
-    except Exception:
+        starts = self._cu_starts
+        idx = bisect.bisect_right(starts, ref) - 1
+        if idx >= 0:
+            start, end, cu = self._cu_entries[idx]
+            if start <= ref < end:
+                try:
+                    return cu.get_DIE_from_refaddr(ref)
+                except Exception:
+                    pass
+        try:
+            return self._dwarf.get_DIE_from_refaddr(ref)
+        except Exception:
+            return None
+
+    def lookup(self, ref):
+        cached = self.by_off.get(ref, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        die = self.get_die(ref)
+        if die is None:
+            self.by_off[ref] = None
+            return None
+        return _py_convert(die, self.by_off)
+
+
+def _decode_str(val):
+    if isinstance(val, bytes):
+        return val.decode("utf-8", "replace")
+    return str(val)
+
+
+def _die_name(die):
+    a = die.attributes.get("DW_AT_name")
+    if a is None:
         return None
+    v = a.value
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+
+
+def _member_loc_from_attr(a):
+    if a is None:
+        return None
+    v = a.value
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if not hasattr(v, "__iter__"):
+        return None
+    # DW_OP_plus_uconst arrives either as a raw block (DW_FORM_block*,
+    # pyelftools hands back a byte list) or as decoded op objects,
+    # depending on version and producer. Opcode 0x23, then ULEB128.
+    ops = list(v)
+    if not ops:
+        return None
+    if hasattr(ops[0], "opcode_name"):
+        for op in ops:
+            if op.opcode_name == "DW_OP_plus_uconst":
+                return op.args[0] if op.args else 0
+        return 0
+    if ops[0] != DW_OP_PLUS_UCONST:
+        return 0
+    result, shift = 0, 0
+    for byte in ops[1:]:
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            break
+    return result
 
 
 def _member_loc(die):
     try:
-        a = die.attributes.get("DW_AT_data_member_location")
-        if a is None:
-            return None
-        v = a.value
-        if isinstance(v, bool):
-            return None
-        if isinstance(v, int):
-            return v
-        if not hasattr(v, "__iter__"):
-            return None
-        # DW_OP_plus_uconst arrives either as a raw block (DW_FORM_block*,
-        # pyelftools hands back a byte list) or as decoded op objects,
-        # depending on version and producer. Opcode 0x23, then ULEB128.
-        ops = list(v)
-        if not ops:
-            return None
-        if hasattr(ops[0], "opcode_name"):
-            for op in ops:
-                if op.opcode_name == "DW_OP_plus_uconst":
-                    return op.args[0] if op.args else 0
-            return 0
-        if ops[0] != DW_OP_PLUS_UCONST:
-            return 0
-        result, shift = 0, 0
-        for byte in ops[1:]:
-            result |= (byte & 0x7F) << shift
-            shift += 7
-            if not byte & 0x80:
-                break
-        return result
+        return _member_loc_from_attr(die.attributes.get("DW_AT_data_member_location"))
     except Exception:
         return None
+
+
+def _int_from_attr(a):
+    if a is None:
+        return None
+    v = a.value
+    if isinstance(v, bool):
+        return int(v)
+    return v if isinstance(v, int) else None
 
 
 def _int_attr(die, name):
     try:
-        a = die.attributes.get(name)
-        if a is None:
-            return None
-        v = a.value
-        if isinstance(v, bool):
-            return int(v)
-        return v if isinstance(v, int) else None
+        return _int_from_attr(die.attributes.get(name))
     except Exception:
         return None
 
 
+def _ref_from_attr(die, a):
+    if a is None:
+        return None
+    v = a.value
+    if not isinstance(v, int) or isinstance(v, bool):
+        return None
+    return v if a.form == "DW_FORM_ref_addr" else die.cu.cu_offset + v
+
+
+def _py_type_ref(die):
+    return _ref_from_attr(die, die.attributes.get("DW_AT_type"))
+
+
+def _py_linkage(die):
+    attrs = die.attributes
+    a = attrs.get("DW_AT_linkage_name")
+    if a is None:
+        a = attrs.get("DW_AT_MIPS_linkage_name")
+    if a is None:
+        return None
+    v = a.value
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+
+
 def _py_node(die):
-    node = {
+    attrs = die.attributes
+    get = attrs.get
+    a_name = get("DW_AT_name")
+    a_decl = get("DW_AT_declaration")
+    a_ext = get("DW_AT_external")
+    return {
         "tag": die.tag,
-        "name": _die_name(die),
-        "loc": _member_loc(die),
-        "byte_size": _int_attr(die, "DW_AT_byte_size"),
-        "encoding": _int_attr(die, "DW_AT_encoding"),
-        "bit_size": _int_attr(die, "DW_AT_bit_size"),
-        "data_bit_offset": _int_attr(die, "DW_AT_data_bit_offset"),
-        "bit_offset": _int_attr(die, "DW_AT_bit_offset"),
-        "upper_bound": _int_attr(die, "DW_AT_upper_bound"),
-        "count": _int_attr(die, "DW_AT_count"),
-        "const_value": _int_attr(die, "DW_AT_const_value"),
-        "type": None,
+        "name": _decode_str(a_name.value) if a_name is not None else None,
+        "loc": _member_loc_from_attr(get("DW_AT_data_member_location")),
+        "byte_size": _int_from_attr(get("DW_AT_byte_size")),
+        "encoding": _int_from_attr(get("DW_AT_encoding")),
+        "bit_size": _int_from_attr(get("DW_AT_bit_size")),
+        "data_bit_offset": _int_from_attr(get("DW_AT_data_bit_offset")),
+        "bit_offset": _int_from_attr(get("DW_AT_bit_offset")),
+        "upper_bound": _int_from_attr(get("DW_AT_upper_bound")),
+        "lower_bound": _int_from_attr(get("DW_AT_lower_bound")),
+        "count": _int_from_attr(get("DW_AT_count")),
+        "const_value": _int_from_attr(get("DW_AT_const_value")),
+        "declaration": bool(a_decl.value) if a_decl is not None else False,
+        "external": bool(a_ext.value) if a_ext is not None else False,
+        "specification": _ref_from_attr(die, get("DW_AT_specification")),
+        "abstract_origin": _ref_from_attr(die, get("DW_AT_abstract_origin")),
+        "type": _ref_from_attr(die, get("DW_AT_type")),
         "children": [],
     }
-    a = die.attributes.get("DW_AT_type")
-    if a is not None and isinstance(a.value, int):
-        # ref4 / ref_udata are CU-relative, ref_addr is already absolute.
-        node["type"] = (a.value if a.form == "DW_FORM_ref_addr"
-                        else die.cu.cu_offset + a.value)
-    return node
 
 
 def _py_convert(die, by_off):
@@ -865,124 +1169,161 @@ def _py_convert(die, by_off):
         return cached
     node = _py_node(die)
     by_off[key] = node
-    # Only the walkable tags belong in `children`; everything else is still
-    # converted so a later DW_AT_type ref resolves from the same cache.
+    # Only recurse into walkable tags; skip C++ method bodies (DW_TAG_subprogram),
+    # template params, and call sites. Any nested type referenced by DW_AT_type
+    # is resolved lazily on demand through _CuIndex.lookup().
     walkable = []
     for child in die.iter_children():
-        child_node = _py_convert(child, by_off)
-        if child.tag in INTERESTING_TAGS:
-            walkable.append(child_node)
+        if child.tag in _INTERESTING_TAGS:
+            walkable.append(_py_convert(child, by_off))
     node["children"] = walkable
     return node
 
 
-def _py_type_ref(die):
-    a = die.attributes.get("DW_AT_type")
-    if a is None or not isinstance(a.value, int) \
-            or isinstance(a.value, bool):
-        return None
-    return (a.value if a.form == "DW_FORM_ref_addr"
-            else die.cu.cu_offset + a.value)
-
-
-def _py_linkage(die):
+def _py_is_local_var(die):
+    """True when a DW_TAG_variable DIE sits inside a function/block scope."""
     try:
-        a = die.attributes.get("DW_AT_linkage_name")
-        if a is None:
-            return None
-        v = a.value
-        return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+        parent = die.get_parent()
+        while parent is not None:
+            ptag = parent.tag
+            if ptag in _FUNCTION_SCOPE_TAGS:
+                return True
+            if ptag == "DW_TAG_compile_unit":
+                return False
+            parent = parent.get_parent()
     except Exception:
-        return None
+        pass
+    return False
 
 
-def _py_root_from_debug_variable(dwarf, collect=False, struct_name=STRUCT_NAME):
+def _py_resolve_var_attrs(die, cu_index, limit=4):
+    """Fill missing name/linkage/type on a pyelftools DW_TAG_variable DIE."""
+    name = _die_name(die)
+    linkage = _py_linkage(die)
+    ref = _py_type_ref(die)
+    if name is not None and ref is not None and linkage is not None:
+        return name, linkage, ref
+    cur = die
+    for _ in range(limit):
+        attrs = cur.attributes
+        origin_ref = _ref_from_attr(cur, attrs.get("DW_AT_specification"))
+        if origin_ref is None:
+            origin_ref = _ref_from_attr(cur, attrs.get("DW_AT_abstract_origin"))
+        if origin_ref is None:
+            break
+        origin = cu_index.get_die(origin_ref)
+        if origin is None or origin.offset == cur.offset:
+            break
+        if name is None:
+            name = _die_name(origin)
+        if linkage is None:
+            linkage = _py_linkage(origin)
+        if ref is None:
+            ref = _py_type_ref(origin)
+        if name is not None and ref is not None and linkage is not None:
+            break
+        cur = origin
+    return name, linkage, ref
+
+
+def _py_root_from_debug_variable(dwarf, collect=False, struct_name=STRUCT_NAME,
+                                 cu_index=None):
     """Root struct DIE from the `debug` variable's own DW_AT_type.
 
     Same rule as _variable_root, over pyelftools DIEs: only
-    DW_TAG_variable candidates, wrappers peeled, first struct/union wins.
-    With collect, every variable DIE is also recorded as (linkage, name,
-    absolute type ref) in the same single pass, and the scan runs to the
-    end instead of returning at the first struct match.
+    DW_TAG_variable candidates, wrappers peeled, first complete global
+    struct/union/class wins. With collect, every variable DIE is also
+    recorded as (linkage, name, absolute type ref, is_local) in the same
+    single pass, and the scan runs to the end instead of returning at the
+    first struct match.
 
-    Also captures the first matching `struct_name` DW_TAG_structure_type DIE
+    Also captures the first complete matching `struct_name` container DIE
     in the same single pass so the fallback never has to re-walk every CU.
     """
+    if cu_index is None:
+        cu_index = _CuIndex(dwarf)
     actual = None
     found = None
+    found_rank = -1
     struct_fallback = None
+    struct_fallback_decl = None
     variables = [] if collect else None
-    for cu in dwarf.iter_CUs():
+
+    for _start, _end, cu in cu_index._cu_entries:
         for die in cu.iter_DIEs():
             tag = die.tag
-            if tag == "DW_TAG_structure_type":
-                if struct_fallback is None and found is None and _die_name(die) == struct_name:
-                    struct_fallback = die
+            if tag in _STRUCT_FALLBACK_TAGS:
+                if struct_fallback is None and found_rank < 3:
+                    if _die_name(die) == struct_name:
+                        a_decl = die.attributes.get("DW_AT_declaration")
+                        if a_decl is not None and a_decl.value:
+                            if struct_fallback_decl is None:
+                                struct_fallback_decl = die
+                        else:
+                            struct_fallback = die
                 continue
             if tag != "DW_TAG_variable":
                 continue
-            name = _die_name(die)
-            ref = _py_type_ref(die) if (collect or name == "debug") else None
+            name, linkage, ref = _py_resolve_var_attrs(die, cu_index)
+            is_local = _py_is_local_var(die) if (collect or name == "debug") else False
             if collect:
-                variables.append((_py_linkage(die), name, ref))
+                variables.append((linkage, name, ref, is_local))
             if name != "debug" or ref is None:
                 continue
-            try:
-                target = cu.get_DIE_from_refaddr(ref)
-            except Exception:
+            target = cu_index.get_die(ref)
+            if target is None:
                 continue
             peeled, seen = target, 0
-            while peeled is not None and peeled.tag in WRAPPER_TAGS \
+            while peeled is not None and peeled.tag in _WRAPPER_TAGS \
                     and seen < 16:
                 nxt = _py_type_ref(peeled)
                 if nxt is None:
                     peeled = None
                     break
-                try:
-                    peeled = peeled.cu.get_DIE_from_refaddr(nxt)
-                except Exception:
-                    peeled = None
-                    break
+                peeled = cu_index.get_die(nxt)
                 seen += 1
             if actual is None and peeled is not None:
                 actual = _die_name(peeled) or peeled.tag
-            if peeled is not None and peeled.tag in CONTAINER_TAGS:
-                if not collect:
-                    return peeled, actual, variables, struct_fallback
-                if found is None:
+            if peeled is not None and peeled.tag in _CONTAINER_TAGS:
+                a_decl = peeled.attributes.get("DW_AT_declaration")
+                is_complete = not (a_decl is not None and a_decl.value)
+                rank = (0 if is_local else 2) + (1 if is_complete else 0)
+                if rank > found_rank:
                     found = peeled
-    if found is not None:
-        return found, actual, variables, struct_fallback
-    return None, actual, variables, struct_fallback
+                    found_rank = rank
+                    if not collect and rank == 3:
+                        return found, actual, variables, (struct_fallback or struct_fallback_decl)
+
+    best_fallback = struct_fallback if struct_fallback is not None else struct_fallback_decl
+    return found, actual, variables, best_fallback
 
 
-def _model_from_root_die(root_die, actual, struct_name, dwarf, struct_fallback=None):
+def _model_from_root_die(root_die, actual, struct_name, dwarf,
+                         struct_fallback=None, cu_index=None):
     if root_die is None:
         root_die = struct_fallback
     if root_die is None:
+        decl_hit = None
         for cu in dwarf.iter_CUs():
             for die in cu.iter_DIEs():
-                if die.tag == "DW_TAG_structure_type" \
+                if die.tag in _STRUCT_FALLBACK_TAGS \
                         and _die_name(die) == struct_name:
-                    root_die = die
-                    break
+                    a_decl = die.attributes.get("DW_AT_declaration")
+                    if a_decl is not None and a_decl.value:
+                        if decl_hit is None:
+                            decl_hit = die
+                    else:
+                        root_die = die
+                        break
             if root_die is not None:
                 break
+        if root_die is None:
+            root_die = decl_hit
     if root_die is None:
         raise MissingDebug(_no_root_message(actual, struct_name))
-    by_off = {}
-    cu = root_die.cu
-
-    def lookup(ref):
-        node = by_off.get(ref)
-        if node is not None:
-            return node
-        try:
-            return _py_convert(cu.get_DIE_from_refaddr(ref), by_off)
-        except Exception:
-            return None
-
-    return DwarfModel(_py_convert(root_die, by_off), lookup)
+    if cu_index is None:
+        cu_index = _CuIndex(dwarf)
+    return DwarfModel(_py_convert(root_die, cu_index.by_off), cu_index.lookup)
 
 
 def pyelftools_model(elffile, struct_name=STRUCT_NAME):
@@ -992,10 +1333,33 @@ def pyelftools_model(elffile, struct_name=STRUCT_NAME):
     actual type when neither yields a struct/union DIE.
     """
     dwarf = elffile.get_dwarf_info()
+    cu_index = _CuIndex(dwarf)
     root_die, actual, _, struct_fallback = _py_root_from_debug_variable(
-        dwarf, struct_name=struct_name)
+        dwarf, struct_name=struct_name, cu_index=cu_index)
     return _model_from_root_die(
-        root_die, actual, struct_name, dwarf, struct_fallback=struct_fallback)
+        root_die, actual, struct_name, dwarf,
+        struct_fallback=struct_fallback, cu_index=cu_index)
+
+
+def _index_catalog_variables(variables):
+    """Build (by_linkage, by_name) preferring non-local variables and valid refs."""
+    by_linkage, by_name = {}, {}
+    linkage_local, name_local = {}, {}
+    for linkage, name, ref, is_local in variables:
+        if ref is None:
+            continue
+        entry = (name, ref)
+        if linkage:
+            prev_local = linkage_local.get(linkage)
+            if prev_local is None or (prev_local and not is_local):
+                by_linkage[linkage] = entry
+                linkage_local[linkage] = is_local
+        if name:
+            prev_local = name_local.get(name)
+            if prev_local is None or (prev_local and not is_local):
+                by_name[name] = entry
+                name_local[name] = is_local
+    return by_linkage, by_name
 
 
 def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
@@ -1029,17 +1393,15 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                 # symbol is absent (catalog-only resolution). The tree model
                 # below still raises for a present-but-unresolvable `debug`.
                 dwarf = elffile.get_dwarf_info()
+                cu_index = _CuIndex(dwarf)
                 root_die, actual, variables, struct_fallback = \
                     _py_root_from_debug_variable(
-                        dwarf, collect=True, struct_name=struct_name)
-                by_linkage, by_name = {}, {}
-                for linkage, name, ref in variables:
-                    if linkage and linkage not in by_linkage:
-                        by_linkage[linkage] = (name, ref)
-                    if name and name not in by_name:
-                        by_name[name] = (name, ref)
+                        dwarf, collect=True, struct_name=struct_name,
+                        cu_index=cu_index)
+                by_linkage, by_name = _index_catalog_variables(variables)
+                cat_model = DwarfModel(None, cu_index.lookup)
                 roots, flats, skipped = build_catalog(
-                    _catalog_model(dwarf), by_linkage, by_name,
+                    cat_model, by_linkage, by_name,
                     _py_candidates(elffile), prefix)
                 catalog = {"roots": roots, "flats": flats,
                            "skipped": skipped}
@@ -1051,8 +1413,9 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                         "has_debug_info": has_di, "model": None,
                         "catalog": catalog, "backend": "pyelftools",
                     }
-                model = _model_from_root_die(root_die, actual, struct_name,
-                                             dwarf, struct_fallback=struct_fallback)
+                model = _model_from_root_die(
+                    root_die, actual, struct_name, dwarf,
+                    struct_fallback=struct_fallback, cu_index=cu_index)
                 return {
                     "stripped": False, "base": base, "size": size,
                     "has_debug_info": has_di, "model": model,
@@ -1060,7 +1423,6 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                 }
             if base is None:
                 return {"stripped": False, "missing": True}
-            has_di = elffile.get_section_by_name(".debug_info") is not None
             model = pyelftools_model(elffile, struct_name) \
                 if has_di else None
             return {
@@ -1079,15 +1441,53 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
 # ---------------------------------------------------------------------------
 
 _DIE_RE = re.compile(
-    r"^\s*<(\d+)><([0-9a-f]+)>:\s*Abbrev Number:\s*(\d+)"
+    r"^\s*<(\d+)><([0-9a-fA-F]+)>:\s*Abbrev Number:\s*(\d+)"
     r"(?:\s*\((DW_TAG_\w+)\))?")
-_ATTR_RE = re.compile(r"DW_AT_(\w+)\s*:\s*(.*)$")
 _NAME_RE = re.compile(r"^(?:\([^)]*\):\s*)?(.*\S)\s*$")
-_REF_RE = re.compile(r"^<0x([0-9a-f]+)>")
+_REF_RE = re.compile(r"^<0x([0-9a-fA-F]+)>")
 _UPCONST_RE = re.compile(r"DW_OP_plus_uconst:\s*(\S+)")
-_LEADING_INT_RE = re.compile(r"^(-?0x[0-9a-fA-F]+|-?\d+)")
-_INT_ATTRS = ("byte_size", "encoding", "bit_size", "data_bit_offset",
-              "bit_offset", "upper_bound", "count", "const_value")
+_LEADING_INT_RE = re.compile(r"^(-?0[xX][0-9a-fA-F]+|-?\d+)")
+
+_INT_ATTRS = frozenset((
+    "byte_size",
+    "encoding",
+    "bit_size",
+    "data_bit_offset",
+    "bit_offset",
+    "upper_bound",
+    "lower_bound",
+    "count",
+    "const_value",
+))
+
+_READELF_KEEP_ATTRS = _INT_ATTRS | frozenset((
+    "name",
+    "linkage_name",
+    "MIPS_linkage_name",
+    "type",
+    "data_member_location",
+    "declaration",
+    "external",
+    "specification",
+    "abstract_origin",
+))
+
+_READELF_KEEP_TAGS = (
+    _WRAPPER_TAGS
+    | _CONTAINER_TAGS
+    | _INTERESTING_TAGS
+    | frozenset((
+        "DW_TAG_variable",
+        "DW_TAG_enumeration_type",
+        "DW_TAG_base_type",
+        "DW_TAG_pointer_type",
+        "DW_TAG_reference_type",
+        "DW_TAG_rvalue_reference_type",
+        "DW_TAG_ptr_to_member_type",
+        "DW_TAG_subroutine_type",
+        "DW_TAG_unspecified_type",
+    ))
+)
 
 
 def _parse_int(text):
@@ -1100,95 +1500,181 @@ def _parse_int(text):
     if not m:
         return None
     token = m.group(1)
-    return int(token, 16) if "x" in token else int(token, 10)
+    return int(token, 16) if ("x" in token or "X" in token) else int(token, 10)
+
+
+def _parse_flag(text):
+    t = text.strip()
+    if not t:
+        return False
+    if t.startswith("1") or t.lower().startswith("true"):
+        return True
+    if t.startswith("0") or t.lower().startswith("false"):
+        return False
+    return True
 
 
 def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
                       allow_missing=False):
-    """Parse `readelf --debug-dump=info` into the same node model."""
-    p = run([f"{prefix}readelf", "--debug-dump=info", elf])
-    if p.returncode != 0:
-        return None
+    """Stream `readelf --debug-dump=info` into the same node model."""
+    proc = subprocess.Popen(
+        [f"{prefix}readelf", "--debug-dump=info", elf],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1024 * 1024,
+    )
     nodes = []
+    by_off = {}
     current = None
-    for raw in p.stdout.splitlines():
-        if "Abbrev Number:" in raw:
-            m = _DIE_RE.match(raw)
-        else:
-            m = None
-        if m:
-            depth, off, tag = int(m.group(1)), int(m.group(2), 16), m.group(4)
-            if tag is None:
-                current = None  # null DIE: ends the sibling chain
-                continue
-            current = {
-                "depth": depth, "off": off, "tag": tag, "name": None,
-                "type": None, "loc": None, "linkage": None,
-                "byte_size": None,
-                "encoding": None, "bit_size": None, "data_bit_offset": None,
-                "bit_offset": None, "upper_bound": None, "count": None,
-                "const_value": None, "children": [],
-            }
-            nodes.append(current)
-            continue
-        if current is None or "DW_AT_" not in raw:
-            continue
-        m = _ATTR_RE.search(raw)
-        if not m:
-            continue
-        key, value = m.group(1), m.group(2)
-        if key == "name" and current["name"] is None:
-            nm = _NAME_RE.match(value)
-            if nm:
-                current["name"] = nm.group(1)
-        elif key in ("linkage_name", "MIPS_linkage_name") \
-                and current["linkage"] is None:
-            nm = _NAME_RE.match(value)
-            if nm:
-                current["linkage"] = nm.group(1)
-        elif key == "type" and current["type"] is None:
-            rm = _REF_RE.match(value.strip())
-            if rm:
-                current["type"] = int(rm.group(1), 16)
-        elif key == "data_member_location" and current["loc"] is None:
-            parsed = _parse_int(value)
-            current["loc"] = 0 if parsed is None else parsed
-        elif key in _INT_ATTRS and current[key] is None:
-            current[key] = _parse_int(value)
+    # Stack of (depth, node_or_None, is_func_scope) for O(1) parent linking
+    # and function-scope detection while streaming.
+    stack = []
+    func_depth = 0
 
-    if not nodes:
+    keep_tags = _READELF_KEEP_TAGS
+    keep_attrs = _READELF_KEEP_ATTRS
+    int_attrs = _INT_ATTRS
+    interesting_tags = _INTERESTING_TAGS
+    func_scope_tags = _FUNCTION_SCOPE_TAGS
+    die_re = _DIE_RE
+    name_re = _NAME_RE
+    ref_re = _REF_RE
+
+    try:
+        for raw in proc.stdout:
+            if "Abbrev Number:" in raw:
+                m = die_re.match(raw)
+                if m:
+                    depth = int(m.group(1))
+                    tag = m.group(4)
+                    while stack and stack[-1][0] >= depth:
+                        if stack.pop()[2]:
+                            func_depth -= 1
+                    if tag is None:
+                        current = None  # null DIE: ends the sibling chain
+                        continue
+                    is_func = tag in func_scope_tags
+                    if tag not in keep_tags:
+                        current = None
+                        if is_func:
+                            func_depth += 1
+                        stack.append((depth, None, is_func))
+                        continue
+                    off = int(m.group(2), 16)
+                    current = {
+                        "tag": tag,
+                        "name": None,
+                        "type": None,
+                        "loc": None,
+                        "linkage": None,
+                        "byte_size": None,
+                        "encoding": None,
+                        "bit_size": None,
+                        "data_bit_offset": None,
+                        "bit_offset": None,
+                        "upper_bound": None,
+                        "lower_bound": None,
+                        "count": None,
+                        "const_value": None,
+                        "declaration": False,
+                        "external": False,
+                        "specification": None,
+                        "abstract_origin": None,
+                        "is_local": func_depth > 0,
+                        "children": [],
+                    }
+                    nodes.append(current)
+                    by_off[off] = current
+                    if stack and stack[-1][1] is not None and tag in interesting_tags:
+                        stack[-1][1]["children"].append(current)
+                    if is_func:
+                        func_depth += 1
+                    stack.append((depth, current, is_func))
+                    continue
+
+            if current is None:
+                continue
+            idx = raw.find("DW_AT_")
+            if idx == -1:
+                continue
+            colon = raw.find(":", idx + 6)
+            if colon == -1:
+                continue
+            key = raw[idx + 6:colon].strip()
+            if key not in keep_attrs:
+                continue
+            value = raw[colon + 1:]
+            if key == "name":
+                if current["name"] is None:
+                    nm = name_re.match(value.lstrip())
+                    if nm:
+                        current["name"] = nm.group(1)
+            elif key == "linkage_name" or key == "MIPS_linkage_name":
+                if current["linkage"] is None:
+                    nm = name_re.match(value.lstrip())
+                    if nm:
+                        current["linkage"] = nm.group(1)
+            elif key == "type":
+                if current["type"] is None:
+                    rm = ref_re.match(value.strip())
+                    if rm:
+                        current["type"] = int(rm.group(1), 16)
+            elif key == "data_member_location":
+                if current["loc"] is None:
+                    parsed = _parse_int(value)
+                    current["loc"] = 0 if parsed is None else parsed
+            elif key in int_attrs:
+                if current[key] is None:
+                    current[key] = _parse_int(value)
+            elif key == "declaration":
+                current["declaration"] = _parse_flag(value)
+            elif key == "external":
+                current["external"] = _parse_flag(value)
+            elif key == "specification":
+                if current["specification"] is None:
+                    rm = ref_re.match(value.strip())
+                    if rm:
+                        current["specification"] = int(rm.group(1), 16)
+            elif key == "abstract_origin":
+                if current["abstract_origin"] is None:
+                    rm = ref_re.match(value.strip())
+                    if rm:
+                        current["abstract_origin"] = int(rm.group(1), 16)
+    finally:
+        proc.stdout.close()
+        proc.stderr.read()
+        proc.stderr.close()
+        rc = proc.wait()
+
+    if rc != 0 or not nodes:
         return None
-    by_off = {n["off"]: n for n in nodes}
-    root, actual = _variable_root(nodes, by_off.get)
+
+    lookup = by_off.get
+    root, actual = _variable_root(nodes, lookup)
     if root is None:
+        decl_hit = None
         for n in nodes:
-            if n["tag"] == "DW_TAG_structure_type" \
-                    and n["name"] == struct_name:
-                root = n
-                break
+            if n["tag"] in _STRUCT_FALLBACK_TAGS and n["name"] == struct_name:
+                if n["declaration"]:
+                    if decl_hit is None:
+                        decl_hit = n
+                else:
+                    root = n
+                    break
+        if root is None:
+            root = decl_hit
     if root is None and not allow_missing:
         raise MissingDebug(_no_root_message(actual, struct_name))
-    stack = []
-    for n in nodes:
-        while stack and stack[-1]["depth"] >= n["depth"]:
-            stack.pop()
-        if stack and n["tag"] in INTERESTING_TAGS:
-            stack[-1]["children"].append(n)
-        stack.append(n)
-    for n in nodes:
-        n.pop("depth", None)
-        n.pop("off", None)
-    model = DwarfModel(root, by_off.get)
-    by_linkage, by_name = {}, {}
+
+    model = DwarfModel(root, lookup)
+    variables = []
     for n in nodes:
         if n["tag"] != "DW_TAG_variable":
             continue
-        ref = (n.get("name"), n.get("type"))
-        if n.get("linkage") and n["linkage"] not in by_linkage:
-            by_linkage[n["linkage"]] = ref
-        if n.get("name") and n["name"] not in by_name:
-            by_name[n["name"]] = ref
-    model.catalog_variables = (by_linkage, by_name)
+        vname, linkage, ref = _resolve_var_attrs(n, lookup)
+        variables.append((linkage, vname, ref, n["is_local"]))
+    model.catalog_variables = _index_catalog_variables(variables)
     return model
 
 
@@ -1197,7 +1683,7 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
 # ---------------------------------------------------------------------------
 
 
-_CACHE_SCHEMA_VERSION = 1
+_CACHE_SCHEMA_VERSION = 2
 _CACHE_MAX_ENTRIES = 64
 
 
@@ -1211,10 +1697,12 @@ def _elf_cache_dir():
 
 
 def _elf_fingerprint(elf):
-    """Fast content fingerprint (size + mtime_ns + head/mid/tail BLAKE2b)."""
+    """Fast content fingerprint (size + mtime_ns + ctime_ns + ino + head/mid/tail BLAKE2b)."""
     st = os.stat(elf)
     h = hashlib.blake2b(digest_size=16)
-    h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+    h.update(
+        f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}".encode("ascii")
+    )
     with open(elf, "rb") as f:
         h.update(f.read(8192))
         if st.st_size > 16384:
@@ -1264,13 +1752,20 @@ def _load_cache(path, elf):
     return None
 
 
+def _safe_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def _save_cache(path, payload):
     if not path:
         return
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
         d = os.path.dirname(path)
         os.makedirs(d, exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, separators=(",", ":"))
         os.replace(tmp, path)
@@ -1282,7 +1777,7 @@ def _save_cache(path, payload):
                 if name.endswith(".json")
             ]
             if len(entries) > _CACHE_MAX_ENTRIES:
-                entries.sort(key=lambda p: os.path.getmtime(p))
+                entries.sort(key=_safe_mtime)
                 for stale in entries[:-_CACHE_MAX_ENTRIES]:
                     try:
                         os.remove(stale)
@@ -1291,7 +1786,11 @@ def _save_cache(path, payload):
         except OSError:
             pass
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 def resolve(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
@@ -1351,7 +1850,12 @@ def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
         # must produce a complete result on its own, never a NameError.
         backend = "nm+readelf"
         syms, has_sym = nm_symbols(elf, prefix)
-        has_di = has_debug_info(elf, prefix)
+        # Single `readelf -W -S` call serves both has_debug_info and --catalog.
+        secs = _readelf_sections(elf, prefix)
+        if secs is not None:
+            has_di = any(name == ".debug_info" for name, _flags in secs.values())
+        else:
+            has_di = has_debug_info(elf, prefix)
         if not has_sym and not has_di:
             raise StripError(STRIP_ERROR)
         if "debug" not in syms:
@@ -1363,7 +1867,8 @@ def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
                     cat_model = None
                 if cat_model is not None:
                     try:
-                        catalog = _catalog_from_readelf(elf, prefix, cat_model)
+                        catalog = _catalog_from_readelf(
+                            elf, prefix, cat_model, secs=secs)
                     except Exception:
                         catalog = None
                     if catalog is not None:
@@ -1390,7 +1895,7 @@ def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
             model = None
         catalog = None
         if want_catalog and model is not None:
-            catalog = _catalog_from_readelf(elf, prefix, model)
+            catalog = _catalog_from_readelf(elf, prefix, model, secs=secs)
 
     tree, leaves = (None, [])
     if model is not None:
@@ -1473,30 +1978,11 @@ def _py_candidates(elffile):
     return out
 
 
-def _catalog_model(dwarf):
+def _catalog_model(dwarf, cu_index=None):
     """DwarfModel resolving across every CU, using O(log C) bisect lookup."""
-    by_off = {}
-    cu_entries = []
-    for cu in dwarf.iter_CUs():
-        cu_entries.append((cu.cu_offset, cu.cu_offset + cu.size, cu))
-    cu_entries.sort(key=lambda item: item[0])
-    cu_starts = [item[0] for item in cu_entries]
-
-    def lookup(ref):
-        node = by_off.get(ref)
-        if node is not None:
-            return node
-        try:
-            idx = bisect.bisect_right(cu_starts, ref) - 1
-            if idx >= 0:
-                start, end, cu = cu_entries[idx]
-                if start <= ref < end:
-                    return _py_convert(cu.get_DIE_from_refaddr(ref), by_off)
-            return _py_convert(dwarf.get_DIE_from_refaddr(ref), by_off)
-        except Exception:
-            return None
-
-    return DwarfModel(None, lookup)
+    if cu_index is None:
+        cu_index = _CuIndex(dwarf)
+    return DwarfModel(None, cu_index.lookup)
 
 
 def _demangle_map(names, prefix="arm-none-eabi-"):
@@ -1508,11 +1994,11 @@ def _demangle_map(names, prefix="arm-none-eabi-"):
     identity = {n: n for n in names}
     if not names:
         return identity
-    mangled = [n for n in names if n.startswith("_Z")]
+    mangled = list(dict.fromkeys(n for n in names if n.startswith("_Z")))
     if not mangled:
         return identity
     blob = "\n".join(mangled) + "\n"
-    for exe in ("%sc++filt" % prefix, "c++filt"):
+    for exe in dict.fromkeys((f"{prefix}c++filt", "c++filt")):
         try:
             p = subprocess.run([exe], input=blob,
                                capture_output=True, text=True)
@@ -1600,9 +2086,9 @@ def build_catalog(model, by_linkage, by_name, candidates, prefix):
 
 _SECTION_RE = re.compile(
     r"\s*\[\s*(\d+)\]\s*(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+"
-    r"[0-9a-fA-F]+\s+\S+\s*([A-Z]*)")
+    r"[0-9a-fA-F]+\s+\S+\s*([A-Za-z]*)")
 _SYMTAB_RE = re.compile(
-    r"^\s*\d+:\s*([0-9a-fA-F]+)\s+(\d+)\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+"
+    r"^\s*\d+:\s*([0-9a-fA-F]+)\s+(0[xX][0-9a-fA-F]+|\d+)\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+"
     r"(\S+)\s*$")
 
 
@@ -1618,33 +2104,38 @@ def _readelf_sections(elf, prefix):
     return secs
 
 
-def _readelf_candidates(elf, prefix):
+def _readelf_candidates(elf, prefix, secs=None):
     """Same writable-OBJECT rule as _py_candidates, via readelf -s/-S."""
-    secs = _readelf_sections(elf, prefix)
+    if secs is None:
+        secs = _readelf_sections(elf, prefix)
     p = run([f"{prefix}readelf", "-W", "-s", elf])
     if secs is None or p.returncode != 0:
         return None
     out = []
+    symtab_re = _SYMTAB_RE
     for line in p.stdout.splitlines():
-        m = _SYMTAB_RE.match(line)
+        m = symtab_re.match(line)
         if not m:
             continue
-        addr, size, typ, ndx, name = (int(m.group(1), 16),
-                                      int(m.group(2)), m.group(3),
-                                      m.group(4), m.group(5))
-        if typ != "OBJECT" or size <= 0 or not name or not ndx.isdigit():
+        typ = m.group(3)
+        if typ != "OBJECT":
+            continue
+        size = int(m.group(2), 0)
+        ndx = m.group(4)
+        name = m.group(5)
+        if size <= 0 or not name or not ndx.isdigit():
             continue
         sec = secs.get(int(ndx))
         if sec is None:
             continue
         if not _is_ram_section("W" in sec[1], sec[0]):
             continue
-        out.append((name, addr, size))
+        out.append((name, int(m.group(1), 16), size))
     return out
 
 
-def _catalog_from_readelf(elf, prefix, model):
-    cands = _readelf_candidates(elf, prefix)
+def _catalog_from_readelf(elf, prefix, model, secs=None):
+    cands = _readelf_candidates(elf, prefix, secs=secs)
     if cands is None:
         return {"roots": [], "flats": [], "skipped": 0}
     by_linkage, by_name = getattr(model, "catalog_variables", ({}, {}))

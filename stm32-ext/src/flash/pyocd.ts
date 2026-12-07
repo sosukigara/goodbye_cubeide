@@ -26,6 +26,14 @@ export function connectModeOf(resetMode: FlashSettings["resetMode"]): string {
   return resetMode === "connect-under-reset" ? "under-reset" : "halt";
 }
 
+function normalizeTarget(mcu: string): string {
+  return mcu.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function quoteArg(arg: string): string {
+  return /[\s"']/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+}
+
 /** `pyocd load` argv. Verify is implicit; reset is implicit (no --no-reset). */
 export function buildPyocdArgs(
   mcu: string,
@@ -34,7 +42,7 @@ export function buildPyocdArgs(
 ): string[] {
   const args = [
     "load",
-    "--target", mcu.toLowerCase().replace(/[^a-z0-9]/g, ""),
+    "--target", normalizeTarget(mcu),
     "--format", "elf",
     "--connect", connectModeOf(settings.resetMode),
   ];
@@ -52,7 +60,9 @@ export function buildPyocdCommand(
   settings: FlashSettings,
   req: FlashRequest,
 ): string {
-  return [DEFAULT_PYOCD, ...buildPyocdArgs(mcu, settings, req)].join(" ");
+  const args = buildPyocdArgs(mcu, settings, req);
+  const lastIdx = args.length - 1;
+  return [DEFAULT_PYOCD, ...args.map((a, i) => (i === lastIdx ? quoteArg(a) : a))].join(" ");
 }
 
 export function resolvePyocdPath(configured: string): { cli: string; searched: string[]; found: boolean } {
@@ -116,6 +126,13 @@ export async function runPyocdFlash(
       details: headDetails,
     };
   }
+  if (normalizeTarget(mcu) === "") {
+    return {
+      ok: false, command,
+      message: `Flash refused: invalid pyOCD target "${mcu}".`,
+      details: headDetails,
+    };
+  }
   if (req.dryRun || process.env["STM32EXT_FLASH_DRY_RUN"] === "1") {
     return {
       ok: true, command, dryRun: true, message: `dry-run: ${command}`,
@@ -166,8 +183,24 @@ export async function runPyocdFlash(
     return {
       ok: false, command, retryable: true,
       message: NO_PROBE_MESSAGE,
- details: [...headDetails,
+      details: [...headDetails,
         `pyocd list (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
+    };
+  }
+  if (isProbeBusyOutput(listed)) {
+    return {
+      ok: false, command, stdout: listed, retryable: false,
+      message: PROBE_BUSY_MESSAGE,
+      details: [...headDetails, `pyocd list (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
+    };
+  }
+  if (listing.exitCode !== 0) {
+    return {
+      ok: false, command, stdout: listed, retryable: true,
+      message: isProbeNotFound(listed)
+        ? NO_PROBE_MESSAGE
+        : `pyocd probe 確認に失敗しました (exit ${listing.exitCode}): ${lastLines(listed)}`,
+      details: [...headDetails, `pyocd list exit=${listing.exitCode} (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
     };
   }
   const started = Date.now();
@@ -188,6 +221,14 @@ export async function runPyocdFlash(
     ...headDetails,
     `exit=${out.exitCode} elapsed=${elapsedMs}ms outBytes=${combined.length}`,
   ];
+  if (out.timedOut === true) {
+    return {
+      ok: false, command, stdout: combined, retryable: true,
+      message: `pyocd load が ${FLASH_TIMEOUT_MS}ms 以内に完了しませんでした。`
+        + "ST-LINK の接続や電源を確認して再試行してください。",
+      details: [...tailDetails, "timedOut=true"],
+    };
+  }
   if (out.exitCode === 0) {
     return { ok: true, command, stdout: combined, message: "書き込み + 検証 OK", details: tailDetails };
   }

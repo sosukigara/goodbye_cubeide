@@ -11,7 +11,7 @@
 // at poll time.
 
 import type { ResolvedSymbol } from "./elfResolver.js";
-import { completionCandidates, isUnder } from "./namePath.js";
+import { ancestorsOf, completionCandidates } from "./namePath.js";
 
 /** Structural subset of a type-tree or catalog node used for item building. */
 export interface PickTreeNode {
@@ -50,7 +50,8 @@ export interface ScannedPick {
 export function bucketOf(name: string, isGroup = false): string {
   let cut = -1;
   for (let i = 0; i < name.length; i += 1) {
-    if (name[i] === "." || name[i] === "[") {
+    const ch = name.charCodeAt(i);
+    if (ch === 46 || ch === 91) { // '.' or '['
       cut = i;
       break;
     }
@@ -127,16 +128,17 @@ export function buildWatchPickItems(args: {
     walkNodes(args.catalogRoots, "", infos);
   }
   const candidates = completionCandidates([...byName.keys(), ...infos.keys()]);
+
+  // O(N * depth) ancestor tally instead of O(C * N) pairwise isUnder scan.
   const underCount = new Map<string, number>();
-  for (const c of candidates) {
-    let n = 0;
-    for (const name of byName.keys()) {
-      if (isUnder(name, c)) {
-        n += 1;
-      }
+  for (const name of byName.keys()) {
+    underCount.set(name, (underCount.get(name) ?? 0) + 1);
+    for (const anc of ancestorsOf(name)) {
+      underCount.set(anc, (underCount.get(anc) ?? 0) + 1);
     }
-    underCount.set(c, n);
   }
+
+  const candidateSet = new Set<string>(candidates);
   const buckets = new Map<string, WatchPickItem[]>();
   const order: string[] = [];
   for (const c of candidates) {
@@ -153,32 +155,52 @@ export function buildWatchPickItems(args: {
     }
     let description: string;
     if (sym !== undefined && !isGroup) {
-      description = `${sym.type} ${sym.size}B off ${sym.offset}`;
-    } else if (info !== undefined && info.type !== "") {
-      description = `${info.type} ${leafCount} leaves`;
+      const typePart = sym.type !== undefined && sym.type.trim() !== "" ? `${sym.type} · ` : "";
+      description = `${typePart}${sym.size}B · off ${sym.offset}`;
     } else {
-      description = `${leafCount} leaves`;
+      const leafLabel = leafCount === 1 ? "1 leaf" : `${leafCount} leaves`;
+      description = info !== undefined && info.type !== ""
+        ? `${info.type} · ${leafLabel}`
+        : leafLabel;
     }
-    if (args.watched.has(c)) {
-      description += " ●監視中";
+    const isWatched = args.watched.has(c);
+    if (isWatched) {
+      description += " · ●監視中";
     }
-    list.push({ label: c, description, picked: args.watched.has(c), separator: false });
+    list.push({ label: c, description, picked: isWatched, separator: false });
   }
   order.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const out: WatchPickItem[] = [];
   for (const bucket of order) {
     out.push({ label: bucket, description: "", picked: false, separator: true });
-    const list = buckets.get(bucket) ?? [];
-    for (const item of list) {
-      out.push(item);
+    const list = buckets.get(bucket);
+    if (list !== undefined) {
+      for (const item of list) {
+        out.push(item);
+      }
     }
   }
   const scanned = args.scanned ?? [];
   if (scanned.length > 0) {
-    out.push({ label: "ソース内変数 (自動分析)", description: "", picked: false, separator: true });
-    for (const s of scanned.slice(0, 60)) {
-      const mark = args.watched.has(s.name) ? " ●監視中" : "";
-      out.push({ label: s.name, description: `${s.detail}${mark}`, picked: args.watched.has(s.name), separator: false });
+    const seenScanned = new Set<string>();
+    const scannedRows: WatchPickItem[] = [];
+    for (const s of scanned) {
+      if (scannedRows.length >= 60) {
+        break;
+      }
+      if (candidateSet.has(s.name) || seenScanned.has(s.name)) {
+        continue;
+      }
+      seenScanned.add(s.name);
+      const isWatched = args.watched.has(s.name);
+      const mark = isWatched ? " · ●監視中" : "";
+      scannedRows.push({ label: s.name, description: `${s.detail}${mark}`, picked: isWatched, separator: false });
+    }
+    if (scannedRows.length > 0) {
+      out.push({ label: "ソース内変数 (自動分析)", description: "", picked: false, separator: true });
+      for (const item of scannedRows) {
+        out.push(item);
+      }
     }
   }
   return out;

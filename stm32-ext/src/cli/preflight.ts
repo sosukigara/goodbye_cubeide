@@ -77,7 +77,7 @@ function defaultIsAlive(pid: number): boolean {
 
 function defaultRun(bin: string, args: readonly string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(bin, [...args], { timeout: 5000 }, (err, stdout) => {
+    execFile(bin, [...args], { timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       if (err !== null) {
         reject(err);
         return;

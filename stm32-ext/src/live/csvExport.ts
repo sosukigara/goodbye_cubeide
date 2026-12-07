@@ -3,11 +3,13 @@
 // testable without a VSCode host. src/extension.ts owns the UI around it.
 
 import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
-import { StringDecoder } from "node:string_decoder";
-import { assertCsvHeader } from "./poller.js";
+import { assertCsvHeader, CSV_HEADER } from "./poller.js";
 
 /** Read/write granularity of the copy. One chunk is one event-loop stall. */
 export const CSV_EXPORT_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/** Upper bound on header line length before failing fast as schema mismatch. */
+const MAX_HEADER_BYTES = Math.max(256, CSV_HEADER.length * 4);
 
 export interface CsvCopyOptions {
   /** Chunk size; defaults to CSV_EXPORT_CHUNK_BYTES. */
@@ -28,17 +30,6 @@ export type CsvCopyResult =
   | { readonly ok: true; readonly rows: number; readonly bytes: number }
   | { readonly ok: false; readonly cause: CsvCopyFailure; readonly reason: string };
 
-/** Non-blank lines in a newline-terminated block. Blank lines are not rows. */
-function countRows(block: string): number {
-  let n = 0;
-  for (const line of block.split("\n")) {
-    if (line.trim() !== "") {
-      n += 1;
-    }
-  }
-  return n;
-}
-
 function reason(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -48,6 +39,13 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => {
     setImmediate(resolve);
   });
+}
+
+function writeAll(fd: number, buf: Uint8Array, len: number): void {
+  let off = 0;
+  while (off < len) {
+    off += writeSync(fd, buf, off, len - off);
+  }
 }
 
 /**
@@ -68,7 +66,7 @@ export async function copyCsvToFile(
   dest: string,
   opts: CsvCopyOptions = {},
 ): Promise<CsvCopyResult> {
-  const chunkBytes = opts.chunkBytes ?? CSV_EXPORT_CHUNK_BYTES;
+  const chunkBytes = Math.max(1, Math.floor(opts.chunkBytes ?? CSV_EXPORT_CHUNK_BYTES));
   let srcFd: number;
   let total: number;
   try {
@@ -78,17 +76,31 @@ export async function copyCsvToFile(
     return { ok: false, cause: "missing", reason: reason(err) };
   }
 
-  const decoder = new StringDecoder("utf8");
   const chunk = Buffer.allocUnsafe(chunkBytes);
   /** Opened only once the header is known good: -1 means "never opened". */
   let destFd = -1;
   let readPos = 0;
+  let bytesWritten = 0;
   let wroteAnything = false;
   let finished = false;
   let rows = 0;
   let headerChecked = false;
-  /** Text after the last newline: the head of a line the next chunk completes. */
-  let carry = "";
+  let lineHasNonWs = false;
+  const headerBytes: number[] = [];
+
+  const validateHeader = (): CsvCopyResult | undefined => {
+    let end = headerBytes.length;
+    if (end > 0 && headerBytes[end - 1] === 0x0d) {
+      end -= 1;
+    }
+    const header = Buffer.from(headerBytes.slice(0, end)).toString("utf8");
+    try {
+      assertCsvHeader(header);
+      return undefined;
+    } catch (err) {
+      return { ok: false, cause: "schema", reason: reason(err) };
+    }
+  };
 
   try {
     while (readPos < total) {
@@ -100,58 +112,90 @@ export async function copyCsvToFile(
       const view = chunk.subarray(0, got);
       readPos += got;
 
-      const text = carry + decoder.write(view);
-      const nl = text.lastIndexOf("\n");
-      const complete = nl < 0 ? "" : text.slice(0, nl + 1);
-      carry = nl < 0 ? text : text.slice(nl + 1);
-
+      let scanStart = 0;
       if (!headerChecked) {
-        // A first line with no newline yet is still in `carry`, not `complete`.
-        const firstNl = complete.indexOf("\n");
-        const header = (firstNl < 0 ? carry : complete.slice(0, firstNl)).replace(/\r$/, "");
-        try {
-          assertCsvHeader(header);
-        } catch (err) {
-          return { ok: false, cause: "schema", reason: reason(err) };
+        const nlIdx = view.indexOf(0x0a);
+        if (nlIdx < 0) {
+          for (let i = 0; i < got; i += 1) {
+            headerBytes.push(view[i]!);
+          }
+          if (headerBytes.length > MAX_HEADER_BYTES) {
+            const err = validateHeader();
+            if (err !== undefined) {
+              return err;
+            }
+          }
+          opts.onProgress?.(readPos, total);
+          await yieldToEventLoop();
+          continue;
+        }
+        for (let i = 0; i < nlIdx; i += 1) {
+          headerBytes.push(view[i]!);
+        }
+        const err = validateHeader();
+        if (err !== undefined) {
+          return err;
         }
         headerChecked = true;
-        rows += firstNl < 0 ? 0 : countRows(complete.slice(firstNl + 1));
-      } else {
-        rows += countRows(complete);
+        scanStart = nlIdx + 1;
+      }
+
+      // Zero-allocation byte scan for non-blank data rows across chunk boundaries.
+      for (let i = scanStart; i < got; i += 1) {
+        const b = view[i]!;
+        if (b === 0x0a) {
+          if (lineHasNonWs) {
+            rows += 1;
+            lineHasNonWs = false;
+          }
+        } else if (b !== 0x20 && b !== 0x09 && b !== 0x0d && b !== 0x0b && b !== 0x0c) {
+          lineHasNonWs = true;
+        }
       }
 
       if (destFd < 0) {
         destFd = openSync(dest, "w");
+        // If the header spanned multiple tiny chunks, flush buffered prefix bytes first.
+        const prefixLen = headerBytes.length - (scanStart > 0 ? scanStart - 1 : 0);
+        if (prefixLen > 0) {
+          const prefixBuf = Buffer.from(headerBytes.slice(0, prefixLen));
+          writeAll(destFd, prefixBuf, prefixBuf.length);
+          bytesWritten += prefixBuf.length;
+        }
       }
-      let off = 0;
-      while (off < got) {
-        off += writeSync(destFd, view, off, got - off);
-      }
+      writeAll(destFd, view, got);
+      bytesWritten += got;
       wroteAnything = true;
       opts.onProgress?.(readPos, total);
       await yieldToEventLoop();
     }
 
     if (!headerChecked) {
-      // Empty, or a first line that never got its newline: not the schema.
-      try {
-        assertCsvHeader("");
-      } catch (err) {
-        return { ok: false, cause: "schema", reason: reason(err) };
+      // Empty file or header-only file without a trailing newline.
+      const err = validateHeader();
+      if (err !== undefined) {
+        return err;
       }
+      destFd = openSync(dest, "w");
+      const hdrBuf = Buffer.from(headerBytes);
+      writeAll(destFd, hdrBuf, hdrBuf.length);
+      bytesWritten += hdrBuf.length;
+      writeSync(destFd, "\n");
+      bytesWritten += 1;
+      wroteAnything = true;
+      finished = true;
+      return { ok: true, rows: 0, bytes: bytesWritten };
     }
     finished = true;
 
     // The sidecar flushes per tick, so the host can catch it mid-row: that
     // trailing fragment is a row, and it is the one that needs the "\n".
-    const tail = carry + decoder.end();
-    let bytes = fstatSync(destFd).size;
-    if (tail.trim() !== "") {
+    if (lineHasNonWs) {
       rows += 1;
       writeSync(destFd, "\n");
-      bytes += 1;
+      bytesWritten += 1;
     }
-    return { ok: true, rows, bytes };
+    return { ok: true, rows, bytes: bytesWritten };
   } catch (err) {
     return { ok: false, cause: "io", reason: reason(err) };
   } finally {

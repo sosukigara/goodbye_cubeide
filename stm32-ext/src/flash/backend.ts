@@ -10,6 +10,8 @@
 export const DEFAULT_CLI = "STM32_Programmer_CLI";
 
 const BUNDLE_PLUGIN_PREFIX = "com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.linux64_";
+/** A programming run past this is a hung probe, not a slow flash. */
+const FLASH_TIMEOUT_MS = 5 * 60_000;
 
 export type FlashProbe = "ST-LINK" | "J-LINK";
 export type FlashInterface = "SWD" | "JTAG";
@@ -67,7 +69,7 @@ export const CLI_INSTALL_GUIDE = [
   "Until then, dry-run mode validates the command shape without hardware.",
 ].join("\n");
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { PROBE_BUSY_MESSAGE, isProbeBusyOutput } from "../probe/conflict.js";
@@ -82,7 +84,7 @@ export function buildFlashArgs(settings: FlashSettings, req: FlashRequest): stri
 }
 
 export function buildFlashCommand(settings: FlashSettings, req: FlashRequest): string {
-  const cli = settings.cliPath || DEFAULT_CLI;
+  const cli = quoteArg(settings.cliPath || DEFAULT_CLI);
   return [cli, ...buildFlashArgs(settings, req).map((a, i) => (i === 3 ? quoteArg(a) : a))].join(" ");
 }
 
@@ -94,7 +96,7 @@ export function buildFlashCommand(settings: FlashSettings, req: FlashRequest): s
 export function resolveCliPath(configured: string): { cli: string; searched: string[]; found: boolean } {
   const name = configured.trim() || DEFAULT_CLI;
   const searched: string[] = [];
-  if (name.includes("/")) {
+  if (name.includes("/") || name.includes("\\")) {
     searched.push(name);
     return { cli: name, searched, found: isExecutable(name) };
   }
@@ -246,9 +248,9 @@ export async function runFlash(
     spawn = spawnCli;
   }
   const started = Date.now();
-  let out: { exitCode: number; stdout: string; stderr: string };
+  let out: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
   try {
-    out = await spawn(resolved.cli, buildFlashArgs(effSettings, req));
+    out = await spawn(resolved.cli, buildFlashArgs(effSettings, req), FLASH_TIMEOUT_MS);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
@@ -265,6 +267,16 @@ export async function runFlash(
     ...headDetails,
     `exit=${out.exitCode} elapsed=${elapsedMs}ms outBytes=${combined.length}`,
   ];
+  if (out.timedOut === true) {
+    return {
+      ok: false,
+      command,
+      stdout: combined,
+      retryable: true,
+      message: `Flash timed out after ${FLASH_TIMEOUT_MS}ms. ST-LINK が応答しない可能性があります。接続を確認して再試行してください。`,
+      details: [...tailDetails, `timedOut=true`],
+    };
+  }
   if (out.exitCode === 0) {
     return { ok: true, command, stdout: combined, message: "Flash + verify OK.", details: tailDetails };
   }

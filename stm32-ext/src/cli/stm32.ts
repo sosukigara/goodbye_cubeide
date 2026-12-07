@@ -12,9 +12,8 @@
 // stderr, the confirmation prompt, audit lines — goes to stderr. The only
 // stdout exception is `--help`, which prints text and exits 0.
 
-import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { sidecarPython } from "../env/venv.js";
+import { activeVenvDir, setVenvDir, sidecarPython } from "../env/venv.js";
 import { DEFAULT_FLASH_SETTINGS, type FlashResult } from "../flash/backend.js";
 import { runPyocdFlash } from "../flash/pyocd.js";
 import type { SpawnResult } from "../flash/spawn.js";
@@ -23,12 +22,15 @@ import { checkPreflight, type PreflightVerdict } from "./preflight.js";
 import {
   argValue,
   defaultProbeOpScript,
+  defaultSpawnWorker,
   RESOLVE_TIMEOUT_MS,
   resolveCliPaths,
   resolveCliVenvDir,
   resolveSymbol,
 } from "./resolve.js";
 import { runSetup, type SetupResult } from "./setup.js";
+
+export { defaultSpawnWorker };
 
 /** Flags that consume the following argv token. */
 const VALUE_FLAGS = new Set(["--resolution", "--elf", "--target", "--interval-ms", "--count"]);
@@ -62,6 +64,15 @@ function splitCommand(argv: readonly string[]): { cmd: string | undefined; args:
 /** Blank (missing, empty, whitespace-only) means "not provided". */
 function nonBlank(v: string | undefined): string | undefined {
   return v !== undefined && v.trim() !== "" ? v : undefined;
+}
+
+/** Strict non-negative base-10 integer parser (rejects trailing junk like "10abc" or "5.5"). */
+function parseStrictNonNegInt(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return Number.NaN;
+  }
+  return Number.parseInt(trimmed, 10);
 }
 
 function usage(): string {
@@ -107,59 +118,23 @@ export interface CliDeps {
     | undefined;
 }
 
-/** Spawn the worker: ONE JSON object on stdin, ONE JSON object on stdout. */
-export function defaultSpawnWorker(
-  python: string,
-  script: string,
-  requestJson: string,
-  timeoutMs: number,
-): Promise<SpawnResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(python, [script], { shell: false });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    if (typeof timer.unref === "function") {
-      timer.unref();
-    }
-    child.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString();
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString();
-    });
-    child.stdin.on("error", () => {
-      // spawn failure surfaces via "error" below; a broken pipe needs no extra report
-    });
-    child.on("error", (err: Error) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code: number | null) => {
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? 1,
-        stdout,
-        stderr,
-        ...(timedOut ? { timedOut: true } : {}),
-      });
-    });
-    child.stdin.write(requestJson);
-    child.stdin.end();
-  });
-}
-
 /** Readline prompt that writes the question to stderr, never stdout. */
 function stderrPrompt(question: string): Promise<string> {
   return new Promise((resolve) => {
     const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let settled = false;
+    rl.on("close", () => {
+      if (!settled) {
+        settled = true;
+        resolve("");
+      }
+    });
     rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer);
+      if (!settled) {
+        settled = true;
+        rl.close();
+        resolve(answer);
+      }
     });
   });
 }
@@ -208,6 +183,9 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
     }
     if (result.stderr !== "") {
       toStderr(result.stderr);
+    }
+    if (result.timedOut === true) {
+      return { error: `worker ${op} timed out after ${timeoutMs}ms` };
     }
     let payload: unknown;
     try {
@@ -263,7 +241,7 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
     case "set": {
       const name = args[0];
       const rawValue = args[1];
-      if (name === undefined || name.trim() === "" || rawValue === undefined) {
+      if (name === undefined || name.trim() === "" || rawValue === undefined || rawValue.trim() === "") {
         return fail("set", "preflight", "usage: stm32 set <name> <value> [--elf <path>] [--target <id>] [--resolution <path>] [--mock] [--yes]");
       }
       const pf = await (deps?.preflight ?? checkPreflight)();
@@ -333,7 +311,13 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
 
     case "setup": {
       const run = deps?.setup ?? runSetup;
-      const result = await run();
+      let result: SetupResult;
+      try {
+        result = await run();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return fail("setup", "op", `setup failed: ${detail}`);
+      }
       emit({ op: "setup", ...result });
       // 2, not 1: every other host-side failure here goes through fail(),
       // which is the documented "usage / resolve / refusal" code.
@@ -350,10 +334,7 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
         return fail("flash", "preflight", pf.error);
       }
       // Reuse the ELF/target authority; the positional <elf> wins over --elf/STM32_ELF.
-      const paths = resolveCliPaths(
-        elfArg.trim() !== "" ? ["--elf", elfArg, ...argv.filter((t) => t !== elfArg)] : argv,
-        env,
-      );
+      const paths = resolveCliPaths(["--elf", elfArg, ...argv], env);
       if (!paths.ok) {
         return fail("flash", "resolve", paths.error);
       }
@@ -368,15 +349,32 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
         if (!(deps?.isTTY ?? (process.stdin.isTTY === true))) {
           return fail("flash", "op", "Flash refused: user confirmation required (pass --yes or run on a TTY).");
         }
-        const answer = await (deps?.prompt ?? stderrPrompt)(`Flash ${paths.elf}? This overwrites target firmware. [y/N] `);
-        confirmed = /^\s*y(es)?\s*$/i.test(answer);
+        try {
+          const answer = await (deps?.prompt ?? stderrPrompt)(`Flash ${paths.elf}? This overwrites target firmware. [y/N] `);
+          confirmed = /^\s*y(es)?\s*$/i.test(answer);
+        } catch {
+          confirmed = false;
+        }
       }
       if (!confirmed && !dryRun) {
         return fail("flash", "op", "Flash refused: user confirmation required (confirmless write is forbidden).");
       }
       const run = deps?.flashRunner
-        ?? ((mcu: string, req: { elfPath: string; confirmed: boolean; dryRun?: boolean }) =>
-          runPyocdFlash(mcu, DEFAULT_FLASH_SETTINGS, req));
+        ?? (async (mcu: string, req: { elfPath: string; confirmed: boolean; dryRun?: boolean }) => {
+          // Expose the CLI-owned venv to pyocd tool resolution when no extension
+          // venv is active, so `stm32 flash` finds the pyocd installed by `stm32 setup`.
+          const prevVenv = activeVenvDir();
+          if (prevVenv === undefined) {
+            setVenvDir(venvDir);
+          }
+          try {
+            return await runPyocdFlash(mcu, DEFAULT_FLASH_SETTINGS, req);
+          } finally {
+            if (prevVenv === undefined) {
+              setVenvDir(prevVenv);
+            }
+          }
+        });
       let result: FlashResult;
       try {
         result = await run(paths.target, { elfPath: paths.elf, confirmed: true, ...(dryRun ? { dryRun: true } : {}) });
@@ -395,7 +393,7 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
     }
 
     case "poll": {
-      if (args.length === 0) {
+      if (args.length === 0 || args.some((a) => a.trim() === "")) {
         return fail("poll", "preflight", "usage: stm32 poll <name...> [--elf <path>] [--target <id>] [--resolution <path>] [--count <n>] [--interval-ms <n>] [--mock]");
       }
       const pf = await (deps?.preflight ?? checkPreflight)();
@@ -408,8 +406,8 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
       }
       const countRaw = nonBlank(argValue(argv, "--count")) ?? "10";
       const intervalRaw = nonBlank(argValue(argv, "--interval-ms")) ?? "100";
-      const count = Number.parseInt(countRaw, 10);
-      const intervalMs = Number.parseInt(intervalRaw, 10);
+      const count = parseStrictNonNegInt(countRaw);
+      const intervalMs = parseStrictNonNegInt(intervalRaw);
       if (!Number.isSafeInteger(count) || count < 1 || count > 10000) {
         return fail("poll", "preflight", `invalid --count: ${countRaw} (want 1..10000)`);
       }

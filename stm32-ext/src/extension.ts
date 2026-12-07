@@ -71,8 +71,8 @@ import {
   isProbeBusyOutput,
   parseNmSymbol,
   parseNmSymbolSize,
+  parseNewSampleLines,
   partitionOutOfWindowSymbols,
-  readNewSamples,
   readSessionLock,
   resolveWatchlist,
   targetOfMcu,
@@ -453,7 +453,7 @@ export class LivePanelProvider {
    * Set exactly once in activate(); assignment overwrites so a second
    * subscription can never accumulate (no double-delivery).
    */
-  private sampleSink?: (samples: readonly LiveSample[]) => void;
+  private sampleSink?: (rawSamples: readonly LiveSample[], coalescedSamples: readonly LiveSample[]) => void;
   private child: ChildProcess | undefined;
   private childPid: number | undefined;
   private tailTimer: NodeJS.Timeout | undefined;
@@ -474,6 +474,10 @@ export class LivePanelProvider {
   private headerSkipped = false;
   /** Inode of the CSV being tailed, so a renamed-in rotation is noticed. */
   private tailIno = 0;
+  /** Persistent file descriptor + reusable buffer for zero-churn CSV tailing. */
+  private tailFd: number | undefined;
+  private tailBuf: Buffer = Buffer.allocUnsafe(64 * 1024);
+  private static readonly TAIL_BUF_MAX = 8 * 1024 * 1024;
   private restarts = 0;
   /**
    * CSV line accounting for the drop report (D-4): every complete data line
@@ -717,6 +721,21 @@ export class LivePanelProvider {
     this.post({ kind: "live-watchlist", names: this.watchNames() });
     void this.startSession();
   }
+  private closeTailFd(): void {
+    if (this.tailFd !== undefined) {
+      const fd = this.tailFd;
+      this.tailFd = undefined;
+      try {
+        closeSync(fd);
+      } catch {
+        /* best-effort */
+      }
+    }
+  }
+  dispose(): void {
+    this.closeTailFd();
+    void this.stop();
+  }
   async stop(): Promise<void> {
     this.stopped = true;
     // Invalidate any startSession() still awaiting: it must abort instead of
@@ -727,6 +746,7 @@ export class LivePanelProvider {
       clearInterval(this.tailTimer);
       this.tailTimer = undefined;
     }
+    this.closeTailFd();
     await this.waitForExit();
     this.clearOwnLock();
   }
@@ -1176,6 +1196,7 @@ export class LivePanelProvider {
         clearInterval(this.tailTimer);
         this.tailTimer = undefined;
       }
+      this.closeTailFd();
       if (!wasCurrent) {
         // Stale close from a previous session (stop() already replaced
         // this.child): never auto-restart, or we would kill the new poll.
@@ -1259,6 +1280,7 @@ export class LivePanelProvider {
       size = st.size;
       ino = st.ino;
     } catch {
+      this.closeTailFd();
       return;
     }
     // P0-11: the file was rotated. The byte offset restarts from the top AND
@@ -1267,6 +1289,7 @@ export class LivePanelProvider {
     // checked too, because a rotation that swaps in a file which is already
     // longer than our offset would otherwise be read from the middle.
     if (size < this.tailByte || (this.tailIno !== 0 && ino !== this.tailIno)) {
+      this.closeTailFd();
       this.tailByte = 0;
       this.tailLeftover = "";
       this.csvOffset = 0;
@@ -1277,14 +1300,24 @@ export class LivePanelProvider {
     if (size === this.tailByte) {
       return;
     }
-    let fd: number | undefined;
     try {
-      fd = openSync(this.csvPath, "r");
-      const len = size - this.tailByte;
-      const buf = Buffer.alloc(Math.min(len, 8 * 1024 * 1024));
-      const read = readSync(fd, buf, 0, buf.length, this.tailByte);
+      if (this.tailFd === undefined) {
+        this.tailFd = openSync(this.csvPath, "r");
+      }
+      const len = Math.min(size - this.tailByte, LivePanelProvider.TAIL_BUF_MAX);
+      if (len > this.tailBuf.length) {
+        let nextSize = this.tailBuf.length;
+        while (nextSize < len && nextSize < LivePanelProvider.TAIL_BUF_MAX) {
+          nextSize = Math.min(nextSize * 2, LivePanelProvider.TAIL_BUF_MAX);
+        }
+        this.tailBuf = Buffer.allocUnsafe(nextSize);
+      }
+      const read = readSync(this.tailFd, this.tailBuf, 0, len, this.tailByte);
+      if (read <= 0) {
+        return;
+      }
       this.tailByte += read;
-      const chunk = this.tailLeftover + buf.subarray(0, read).toString("utf8");
+      const chunk = this.tailLeftover + this.tailBuf.toString("utf8", 0, read);
       const lastNl = chunk.lastIndexOf("\n");
       if (lastNl < 0) {
         this.tailLeftover = chunk;
@@ -1312,12 +1345,9 @@ export class LivePanelProvider {
       if (!complete) {
         return;
       }
-      const dataLines = complete.split("\n").filter((l) => l.trim() !== "").length;
-      const { samples, nextLine } = readNewSamples(
-        `timestamp,address,name,value\n${complete}`,
-        this.csvOffset === 0 ? 0 : 1,
-      );
-      this.csvOffset += nextLine - 1;
+      // Single-pass zero-copy parse replacing the old readNewSamples() + split/filter path.
+      const { samples, dataLines } = parseNewSampleLines(complete);
+      this.csvOffset += dataLines;
       this.tailExpected += dataLines;
       this.tailCollected += samples.length;
       this.reportTailDrops(false);
@@ -1331,15 +1361,8 @@ export class LivePanelProvider {
         }
       }
     } catch {
+      this.closeTailFd();
       return;
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          /* best-effort */
-        }
-      }
     }
   }
   /**
@@ -1538,8 +1561,8 @@ export class LivePanelProvider {
       this.samples.splice(0, this.samples.length - 5000);
     }
     this.post({ kind: "live-sample", samples: view });
-    // Forward the SAME batch reference to the Graph panel exactly once.
-    this.sampleSink?.(view);
+    // Forward raw samples to Graph (zero dropped peaks) and coalesced view to the Variable table.
+    this.sampleSink?.(samples, view);
   }
   /**
    * A webview that was hidden (or reloaded) starts with an empty document,
@@ -1583,7 +1606,7 @@ export class LivePanelProvider {
    * Register the single Live->Graph forwarding sink (activate only).
    * Overwrites any previous sink: there is exactly one subscription point.
    */
-  setSampleSink(sink: (samples: readonly LiveSample[]) => void): void {
+  setSampleSink(sink: (rawSamples: readonly LiveSample[], coalescedSamples: readonly LiveSample[]) => void): void {
     this.sampleSink = sink;
   }
   /**
@@ -1819,6 +1842,7 @@ export class LivePanelProvider {
 /** Graph panel: time-series canvas + CSV download (todo5). */
 export class GraphPanelProvider {
   private selected: string[] = [];
+  private readonly selectedSet = new Set<string>();
   /**
    * Archived rows for the selected series, so `graph-download-csv` can hand
    * back real history instead of nothing: the graph had no host handler at
@@ -1890,13 +1914,18 @@ export class GraphPanelProvider {
     this.onDownloadCsv?.(this.archive.slice());
   }
   pushSamples(samples: readonly LiveSample[]): void {
-    if (samples.length === 0) {
+    const wanted = this.selectedSet;
+    if (samples.length === 0 || wanted.size === 0) {
       return;
     }
-    const wanted = new Set(this.selected);
+    const postTarget = this.postTarget;
+    const plotted: LiveSample[] | undefined = postTarget !== undefined ? [] : undefined;
     for (const s of samples) {
       if (wanted.has(s.name)) {
         this.archive.push(s);
+        if (plotted !== undefined) {
+          plotted.push(s);
+        }
       }
     }
     if (this.archive.length > GraphPanelProvider.ARCHIVE_MAX) {
@@ -1907,11 +1936,8 @@ export class GraphPanelProvider {
     // unfiltered made the panel decode every watched name into a Map miss and
     // serialise them over postMessage for nothing. The graph has no use for a
     // name it does not plot.
-    if (this.postTarget !== undefined) {
-      const plotted = samples.filter((s) => wanted.has(s.name));
-      if (plotted.length > 0) {
-        void this.postTarget.postMessage({ kind: "live-sample", samples: plotted });
-      }
+    if (postTarget !== undefined && plotted !== undefined && plotted.length > 0) {
+      void postTarget.postMessage({ kind: "live-sample", samples: plotted });
     }
   }
   private postTarget: vscode.Webview | undefined;
@@ -1943,17 +1969,20 @@ export class GraphPanelProvider {
   }
   addSeries(name: string): void {
     const n = name.trim();
-    if (n !== "" && !this.selected.includes(n)) {
+    if (n !== "" && !this.selectedSet.has(n)) {
       this.selected.push(n);
+      this.selectedSet.add(n);
       this.onWatchChange?.(n, true);
       this.publishSeries();
     }
   }
   removeSeries(name: string): void {
     const n = name.trim();
-    const at = this.selected.indexOf(n);
-    if (at >= 0) {
-      this.selected.splice(at, 1);
+    if (this.selectedSet.delete(n)) {
+      const at = this.selected.indexOf(n);
+      if (at >= 0) {
+        this.selected.splice(at, 1);
+      }
       this.onWatchChange?.(n, false);
       // Only the removed series' history goes: dropping the whole archive
       // made removing one line throw away every other line's CSV rows.
@@ -2987,8 +3016,11 @@ export function activate(context: vscode.ExtensionContext): void {
   // Single Live->Graph forwarding subscription (todo2): every sample batch
   // reaching the Live table is forwarded to the Graph panel exactly once.
   // The sink overwrites on assignment, so no duplicate subscription can exist.
-  livePanel.setSampleSink((samples) => { graphPanel.pushSamples(samples); pushVariableSamples(samples); });
-  context.subscriptions.push(new vscode.Disposable(() => { void livePanel.stop(); }));
+  livePanel.setSampleSink((rawSamples, coalescedSamples) => {
+    graphPanel.pushSamples(rawSamples);
+    pushVariableSamples(coalescedSamples);
+  });
+  context.subscriptions.push(new vscode.Disposable(() => { livePanel.dispose(); }));
   const doBuild = (): Promise<string | undefined> =>
     buildProjectFlow(channel, buildPanel, buildDiags, livePanel, scriptsDir);
   const doBuildFlash = (): Promise<void> =>
@@ -3200,6 +3232,14 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (msg.kind === "var-pick") {
         void pickVariablesFlow(msg.query ?? "");
+        return;
+      }
+      if ((msg as { kind: string; name: string }).kind === "var-plot") {
+        const plotName = (msg as { kind: string; name: string }).name;
+        for (const leaf of livePanel.leavesUnder(plotName)) {
+          graphPanel.addSeries(leaf);
+        }
+        openGraphPanel();
         return;
       }
       if (msg.kind === "var-add") {

@@ -19,28 +19,69 @@ export interface GccDiagnostic {
   readonly raw: string;
 }
 
-// GCC/Clang diagnostic line: path:line:col: kind: message
+// GCC/Clang/as diagnostic line: path:line[:col]: [fatal |internal compiler ]kind: message
 // e.g. /abs/Core/Src/code.cpp:123:5: error: 'x' was not declared
+//      /abs/Core/Src/code.cpp:123:10: fatal error: missing.h: No such file or directory
+//      /abs/Core/Src/code.cpp:42: warning: #warning "deprecated"
 //      /abs/Core/Src/code.cpp:123:5: note: suggested alternative
 // Continuation lines (e.g. " | ...", "In file included from...") are skipped.
-const DIAG_RE = /^(.*?):(\d+):(\d+):\s+(error|warning|note):\s+(.*)$/;
+const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const DIAG_RE = /^(.+?):(\d+)(?::(\d+))?:\s+(fatal error|internal compiler error|error|warning|note):\s+(.*)$/i;
 
 /** Parse GCC-format diagnostics from combined ninja output. Pure. */
 export function parseGccDiagnostics(output: string): GccDiagnostic[] {
   const out: GccDiagnostic[] = [];
-  for (const raw of output.split("\n")) {
-    const line = raw.replace(/\r$/, "");
+  const len = output.length;
+  let pos = 0;
+
+  while (pos < len) {
+    let end = output.indexOf("\n", pos);
+    if (end === -1) {
+      end = len;
+    }
+    const lineEnd = end > pos && output.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    let line = output.slice(pos, lineEnd);
+    pos = end + 1;
+
+    if (line.length < 10) {
+      continue;
+    }
+    if (line.indexOf("\x1b") !== -1) {
+      line = line.replace(ANSI_RE, "");
+    }
+    // Fast pre-filter: skip >98% of non-diagnostic lines before running regex.
+    if (
+      line.indexOf("error:") === -1 &&
+      line.indexOf("warning:") === -1 &&
+      line.indexOf("note:") === -1 &&
+      line.indexOf("Error:") === -1 &&
+      line.indexOf("Warning:") === -1
+    ) {
+      continue;
+    }
     const m = DIAG_RE.exec(line);
     if (m === null) {
       continue;
     }
-    const kind = m[4] as DiagnosticKind;
+    const rawKind = m[4]!.toLowerCase();
+    let kind: DiagnosticKind;
+    let message = m[5] ?? "";
+    if (rawKind === "warning") {
+      kind = "warning";
+    } else if (rawKind === "note") {
+      kind = "note";
+    } else {
+      kind = "error";
+      if (rawKind === "fatal error" || rawKind === "internal compiler error") {
+        message = `${rawKind}: ${message}`;
+      }
+    }
     out.push({
       file: m[1] ?? "",
       line: Number(m[2] ?? "1"),
-      col: Number(m[3] ?? "1"),
+      col: m[3] !== undefined ? Number(m[3]) : 1,
       kind,
-      message: m[5] ?? "",
+      message,
       raw: line,
     });
   }
@@ -54,13 +95,37 @@ export interface NinjaProgress {
 
 /** Parse ninja's "[12/318] ..." progress markers. Returns the last one seen. Pure. */
 export function parseNinjaProgress(output: string): NinjaProgress | undefined {
-  let last: NinjaProgress | undefined;
-  const re = /\[(\d+)\/(\d+)\]/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(output)) !== null) {
-    last = { done: Number(m[1]), total: Number(m[2]) };
+  // Scan backward from the end to find the last "[digits/digits]" in O(1) near EOF.
+  let close = output.lastIndexOf("]");
+  while (close > 2) {
+    const open = output.lastIndexOf("[", close - 1);
+    if (open === -1) {
+      return undefined;
+    }
+    let slash = -1;
+    let valid = true;
+    for (let i = open + 1; i < close; i++) {
+      const c = output.charCodeAt(i);
+      if (c === 47) {
+        if (slash !== -1) {
+          valid = false;
+          break;
+        }
+        slash = i;
+      } else if (c < 48 || c > 57) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && slash > open + 1 && slash < close - 1) {
+      return {
+        done: Number(output.slice(open + 1, slash)),
+        total: Number(output.slice(slash + 1, close)),
+      };
+    }
+    close = output.lastIndexOf("]", close - 1);
   }
-  return last;
+  return undefined;
 }
 
 export interface NinjaRunOptions {
@@ -90,9 +155,19 @@ export function parseNinjaAction(chunk: string): { progress: NinjaProgress; acti
   if (progress === undefined) {
     return undefined;
   }
-  const lines = chunk.split("\n").filter((l) => l.trim().length > 0);
-  const last = lines[lines.length - 1] ?? "";
-  return { progress, action: last.replace(/\r$/, "").slice(0, 160) };
+  // Scan backward to find the last non-empty line without splitting the chunk.
+  let end = chunk.length;
+  while (end > 0) {
+    const nl = chunk.lastIndexOf("\n", end - 1);
+    const start = nl + 1;
+    const lineEnd = end > start && chunk.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    const line = chunk.slice(start, lineEnd);
+    if (line.trim().length > 0) {
+      return { progress, action: line.slice(0, 160) };
+    }
+    end = nl;
+  }
+  return { progress, action: "" };
 }
 
 function runExec(
@@ -172,7 +247,30 @@ export async function runNinja(opts: NinjaRunOptions): Promise<NinjaRunResult> {
 
 /** Lines worth showing as the cause: ninja/linker failures that carry no
  *  file:line:col, so parseGccDiagnostics cannot see them. */
-const CAUSE_RE = /(ninja: (?:fatal|error|warning):|^\s*(?:arm-none-eabi-)?ld: |overflowed by|undefined reference|cannot find |No such file or directory|not installed)/m;
+const CAUSE_RE = /(ninja: (?:fatal|error|warning):|^\s*(?:arm-none-eabi-)?ld: |fatal error:|overflowed by|undefined reference|cannot find |No such file or directory|not installed)/m;
+
+function findCauseLine(text: string): { cause?: string; lastNonEmpty: string } {
+  const len = text.length;
+  let pos = 0;
+  let lastNonEmpty = "";
+  while (pos < len) {
+    let end = text.indexOf("\n", pos);
+    if (end === -1) {
+      end = len;
+    }
+    const lineEnd = end > pos && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    const line = text.slice(pos, lineEnd).trim();
+    pos = end + 1;
+    if (line.length === 0) {
+      continue;
+    }
+    lastNonEmpty = line;
+    if (CAUSE_RE.test(line)) {
+      return { cause: line, lastNonEmpty };
+    }
+  }
+  return { lastNonEmpty };
+}
 
 /**
  * Explain a failed build in the user's terms.
@@ -191,19 +289,18 @@ export function describeBuildFailure(result: {
   if (result.ok) {
     return "";
   }
-  const lines = `${result.stderr}\n${result.stdout}`.split("\n");
-  for (const raw of lines) {
-    const line = raw.replace(/\r$/, "").trim();
-    if (line !== "" && CAUSE_RE.test(line)) {
-      if (/not installed\?/.test(line)) {
-        return `${line}\nPATH に見つかりません。VS Code をターミナル以外から起動した場合は ~/.local/bin が PATH に含まれません。code /usr/bin/code で起動し直してください。`;
-      }
-      return line;
+  const errScan = findCauseLine(result.stderr);
+  const found = errScan.cause ?? findCauseLine(result.stdout).cause;
+  if (found !== undefined) {
+    if (/not installed\?/.test(found)) {
+      return `${found}\nPATH に見つかりません。VS Code をターミナル以外から起動した場合は ~/.local/bin が PATH に含まれません。code /usr/bin/code で起動し直してください。`;
     }
+    return found;
   }
-  const stderrTail = lines.map((l) => l.trim()).filter((l) => l !== "").slice(-1)[0] ?? "";
-  return stderrTail !== ""
-    ? `exit ${result.exitCode}: ${stderrTail}`
+  const outTail = findCauseLine(result.stdout).lastNonEmpty;
+  const tail = outTail !== "" ? outTail : errScan.lastNonEmpty;
+  return tail !== ""
+    ? `exit ${result.exitCode}: ${tail}`
     : `ビルドが exit ${result.exitCode} で失敗しましたが。原因行が出力にありません。`;
 }
 

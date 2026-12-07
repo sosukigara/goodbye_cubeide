@@ -348,6 +348,65 @@ export function readNewSamples(csv: string, fromLine: number): { samples: LiveSa
 }
 
 /**
+ * Single-pass, zero-copy parser for already-framed CSV data lines (no header
+ * prepending, no split/filter allocation). Returns both the parsed samples and
+ * the count of non-empty data lines seen so tail drop accounting stays exact
+ * without a second pass over the chunk.
+ */
+export function parseNewSampleLines(
+  chunk: string,
+): { samples: LiveSample[]; dataLines: number } {
+  const samples: LiveSample[] = [];
+  let dataLines = 0;
+  let pos = 0;
+  const totalLen = chunk.length;
+
+  while (pos < totalLen) {
+    const nl = chunk.indexOf("\n", pos);
+    if (nl < 0) {
+      break;
+    }
+    let end = nl;
+    if (end > pos && chunk.charCodeAt(end - 1) === 13) {
+      end -= 1;
+    }
+    // Check if the line has any non-whitespace characters without allocating.
+    let nonEmpty = false;
+    for (let i = pos; i < end; i++) {
+      const ch = chunk.charCodeAt(i);
+      if (ch !== 32 && ch !== 9) {
+        nonEmpty = true;
+        break;
+      }
+    }
+    if (nonEmpty) {
+      dataLines += 1;
+      const c1 = chunk.indexOf(",", pos);
+      if (c1 > pos && c1 < end) {
+        const c2 = chunk.indexOf(",", c1 + 1);
+        if (c2 > c1 + 1 && c2 < end) {
+          const c3 = chunk.indexOf(",", c2 + 1);
+          if (c3 > c2 + 1 && c3 <= end) {
+            const c4 = chunk.indexOf(",", c3 + 1);
+            if (c4 < 0 || c4 >= end) {
+              const timestamp = chunk.slice(pos, c1);
+              const address = chunk.slice(c1 + 1, c2);
+              const name = chunk.slice(c2 + 1, c3);
+              const value = chunk.slice(c3 + 1, end);
+              if (timestamp && address && name) {
+                samples.push({ timestamp, address, name, value });
+              }
+            }
+          }
+        }
+      }
+    }
+    pos = nl + 1;
+  }
+  return { samples, dataLines };
+}
+
+/**
  * Parse `nm -S --defined-only` output for a global symbol address (0x...).
  *
  * The address alone is what the watch path needs — an extra of unknown width

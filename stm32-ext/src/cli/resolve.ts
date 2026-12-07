@@ -77,11 +77,19 @@ export type ResolveSymbolResult =
   | { readonly ok: true; readonly symbol: WorkerSymbol; readonly exitCode: 0 }
   | { readonly ok: false; readonly stage: typeof RESOLVE_STAGE; readonly error: string; readonly exitCode: typeof RESOLVE_EXIT_CODE };
 
-/** Same flag-reading shape as src/build/cli.ts. */
+/** Read `--flag value` or `--flag=value` (first occurrence wins). */
 export function argValue(argv: readonly string[], name: string): string | undefined {
-  const i = argv.indexOf(name);
-  const v = i >= 0 ? argv[i + 1] : undefined;
-  return v;
+  const prefix = `${name}=`;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === name) {
+      return argv[i + 1];
+    }
+    if (token !== undefined && token.startsWith(prefix)) {
+      return token.slice(prefix.length);
+    }
+  }
+  return undefined;
 }
 
 /** Blank (missing, empty, or whitespace-only) means "not provided". */
@@ -165,7 +173,7 @@ export function resolveCliPaths(
     }
   }
 
-  const target = nonBlank(argValue(argv, "--target")) ?? nonBlank(env["STM32_TARGET"]) ?? "";
+  const target = (nonBlank(argValue(argv, "--target")) ?? nonBlank(env["STM32_TARGET"]) ?? "").trim();
   if (target === "") {
     return {
       ok: false,
@@ -255,7 +263,8 @@ export function defaultProbeOpScript(
   return join(fromDir, "scripts", "probe_op.py");
 }
 
-function defaultSpawnWorker(
+/** Spawn the worker: ONE JSON object on stdin, ONE JSON object on stdout. */
+export function defaultSpawnWorker(
   python: string,
   script: string,
   requestJson: string,
@@ -266,11 +275,17 @@ function defaultSpawnWorker(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    if (typeof timer.unref === "function") {
+    const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // process already exited or cannot be signaled
+          }
+        }, timeoutMs)
+      : undefined;
+    if (timer !== undefined && typeof timer.unref === "function") {
       timer.unref();
     }
     child.stdout.on("data", (d: Buffer) => {
@@ -397,6 +412,9 @@ export async function resolveSymbol(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return fail(`cannot run probe worker (${script}): ${detail}`);
+  }
+  if (result.timedOut === true) {
+    return fail(`worker resolve timed out after ${timeoutMs}ms`);
   }
 
   let payload: unknown;

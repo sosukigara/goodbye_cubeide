@@ -33,24 +33,26 @@ export function formatCsv(rows: readonly LiveSample[]): string {
  * disk keeps the full rate; only the in-memory display path is coalesced.
  */
 export function coalesceSamples(samples: readonly LiveSample[]): LiveSample[] {
-  const seen = new Set<string>();
-  let dup = false;
-  for (const s of samples) {
-    if (seen.has(s.name)) {
-      dup = true;
-      break;
-    }
-    seen.add(s.name);
-  }
-  if (!dup) {
+  const n = samples.length;
+  if (n <= 1) {
     return samples as LiveSample[];
   }
-  const latest = new Map<string, LiveSample>();
-  for (const s of samples) {
-    latest.delete(s.name);
-    latest.set(s.name, s);
+  // Single reverse pass preserves exact order of last occurrence without Map
+  // delete/set churn.
+  const seen = new Set<string>();
+  const rev: LiveSample[] = [];
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const s = samples[i]!;
+    if (!seen.has(s.name)) {
+      seen.add(s.name);
+      rev.push(s);
+    }
   }
-  return [...latest.values()];
+  if (rev.length === n) {
+    return samples as LiveSample[];
+  }
+  rev.reverse();
+  return rev;
 }
 
 /**
@@ -121,11 +123,16 @@ export interface LeafMeta {
  * Undecodable input falls back to the raw hex with a "type unknown" note —
  * never a wrong number.
  */
-// Reusable scratch buffers for zero-allocation hot-path value decoding.
+// Reusable scratch buffers for zero-allocation hot-path value decoding/encoding.
 const DECODE_BUF = new ArrayBuffer(8);
 const DECODE_U8 = new Uint8Array(DECODE_BUF);
 const DECODE_DV = new DataView(DECODE_BUF);
 const DECODE_UTF8 = new TextDecoder("utf-8");
+
+const ENCODE_BUF = new ArrayBuffer(8);
+const ENCODE_U8 = new Uint8Array(ENCODE_BUF);
+const ENCODE_DV = new DataView(ENCODE_BUF);
+const ENCODE_UTF8 = new TextEncoder();
 
 function hexNibble(code: number): number {
   if (code >= 48 && code <= 57) return code - 48;       // '0'..'9'
@@ -156,7 +163,7 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
     return `0x${digits}`;
   }
 
-  // Fast 32-bit integer path avoids BigInt heap allocation for <= 4-byte scalars/bools/bitfields.
+  // Fast 32-bit integer path avoids BigInt heap allocation for <= 4-byte scalars/bools/enums/bitfields.
   if (len <= 8) {
     const kind = meta.kind;
     if (kind === "bool") {
@@ -170,6 +177,33 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
       const bits = len * 4;
       const signed = bits === 32 ? (u | 0) : ((u << (32 - bits)) >> (32 - bits));
       return String(signed);
+    }
+    if (kind === "enum") {
+      const bits = meta.size > 0 ? meta.size * 8 : len * 4;
+      if (bits <= 32) {
+        const u = Number.parseInt(digits, 16) >>> 0;
+        const mask = bits === 32 ? 0xffffffff : ((1 << bits) - 1) >>> 0;
+        const enums = meta.enumerators;
+        let allFit32 = true;
+        if (enums !== undefined) {
+          for (let i = 0; i < enums.length; i++) {
+            const e = enums[i]!;
+            if (!Number.isSafeInteger(e.value) || e.value < -2147483648 || e.value > 4294967295) {
+              allFit32 = false;
+              break;
+            }
+            if ((((e.value >>> 0) & mask) >>> 0) === u) {
+              return e.name;
+            }
+          }
+        }
+        if (allFit32) {
+          const shown = meta.signed
+            ? (bits === 32 ? (u | 0) : ((u << (32 - bits)) >> (32 - bits)))
+            : u;
+          return `${shown} (unknown)`;
+        }
+      }
     }
     if (kind === "bitfield") {
       const width = meta.bitSize ?? len * 4;
@@ -212,10 +246,14 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
     for (let i = 0; i < byteLen; i++) {
       const p = len - (i + 1) * 2;
       const b = (hexNibble(digits.charCodeAt(p)) << 4) | hexNibble(digits.charCodeAt(p + 1));
-      memory[i] = b;
-      if (b === 0 && nul < 0) {
+      if (b === 0) {
         nul = i;
+        break;
       }
+      memory[i] = b;
+    }
+    if (nul === 0) {
+      return "";
     }
     return DECODE_UTF8.decode(nul < 0 ? memory : memory.subarray(0, nul));
   }
@@ -239,10 +277,15 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
       return `${shown} (unknown)`;
     }
     case "bitfield": {
-      const width = BigInt(meta.bitSize ?? len * 4);
-      const at = BigInt(meta.bitOffset ?? 0);
+      const rawWidth = meta.bitSize ?? len * 4;
+      const rawAt = meta.bitOffset ?? 0;
+      if (rawWidth <= 0 || rawAt < 0) {
+        return `0x${digits} (型不明)`;
+      }
+      const width = BigInt(rawWidth);
+      const at = BigInt(rawAt);
       const raw = (v >> at) & ((1n << width) - 1n);
-      return (meta.signed ? BigInt.asIntN(Number(width), raw) : raw).toString(10);
+      return (meta.signed ? BigInt.asIntN(rawWidth, raw) : raw).toString(10);
     }
     case "scalar":
       return (meta.signed ? BigInt.asIntN(len * 4, v) : v).toString(10);
@@ -250,6 +293,23 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
       return `0x${digits} (型不明)`;
   }
 }
+
+/**
+ * Parse a decimal (`123`, `-1`) or hexadecimal (`0xff`, `-0x1`) integer string.
+ * Returns `undefined` if the text is not a valid integer literal.
+ */
+function parseIntegerInput(raw: string): { readonly value: bigint; readonly isHex: boolean } | undefined {
+  if (/^[+-]?\d+$/.test(raw)) {
+    return { value: BigInt(raw), isHex: false };
+  }
+  const hexMatch = /^([+-]?)0[xX]([0-9a-fA-F]+)$/.exec(raw);
+  if (hexMatch !== null) {
+    const mag = BigInt(`0x${hexMatch[2]}`);
+    return { value: hexMatch[1] === "-" ? -mag : mag, isHex: true };
+  }
+  return undefined;
+}
+
 /**
  * The exact inverse of `decodeValue` for the write path: the text a user types
  * in the write prompt -> the member's integer value, as a decimal string ready
@@ -277,7 +337,13 @@ export function encodeWriteValue(
 ): WriteEncoding {
   const raw = text.trim();
   const width = meta?.size ?? size;
+  if (!Number.isInteger(width) || width <= 0) {
+    return { ok: false, reason: `不正なバイト幅です: ${width}` };
+  }
   const limit = 1n << BigInt(width * 8);
+  const minSigned = -(limit >> 1n);
+  const maxSigned = (limit >> 1n) - 1n;
+
   const asUnsigned = (v: bigint, what: string): WriteEncoding => {
     if (v < 0n || v >= limit) {
       return { ok: false, reason: `${what} は ${width} バイトに収まりません (0..${limit - 1n})` };
@@ -285,13 +351,34 @@ export function encodeWriteValue(
     return { ok: true, bits: v.toString(10) };
   };
 
+  const encodeInt = (
+    parsed: { readonly value: bigint; readonly isHex: boolean },
+    signed: boolean,
+    typeName: string,
+  ): WriteEncoding => {
+    let v = parsed.value;
+    if (v < 0n) {
+      if (!signed) {
+        return { ok: false, reason: `${typeName} は符号なしです: ${raw}` };
+      }
+      if (v < minSigned) {
+        return { ok: false, reason: `値 は ${width} バイト符号付きに収まりません (${minSigned}..${maxSigned})` };
+      }
+      v += limit; // two's complement
+    } else if (signed && !parsed.isHex && v > maxSigned) {
+      return { ok: false, reason: `値 は ${width} バイト符号付きに収まりません (${minSigned}..${maxSigned})` };
+    }
+    return asUnsigned(v, "値");
+  };
+
   // No type metadata (an nm-resolved symbol, or an older resolver): the value
-  // is the integer, exactly as the product behaved before typed display.
+  // is the integer, supporting both decimal and 0x-hex literals.
   if (meta === undefined) {
-    if (!/^[+-]?\d+$/.test(raw)) {
+    const parsed = parseIntegerInput(raw);
+    if (parsed === undefined) {
       return { ok: false, reason: `整数を入力してください (型情報が無いため): ${raw}` };
     }
-    return asUnsigned(BigInt(raw), "値");
+    return asUnsigned(parsed.value, "値");
   }
 
   switch (meta.kind) {
@@ -310,20 +397,23 @@ export function encodeWriteValue(
       if (raw === "" || !Number.isFinite(f)) {
         return { ok: false, reason: `有限の実数を入力してください: ${raw}` };
       }
-      const buf = new ArrayBuffer(8);
-      const view = new DataView(buf);
       if (width === 8) {
-        view.setFloat64(0, f, true);
+        ENCODE_DV.setFloat64(0, f, true);
       } else {
         if (width !== 4) {
           return { ok: false, reason: `float の幅 ${width} は書き込み未対応 (4 / 8 のみ)` };
         }
-        view.setFloat32(0, f, true);
+        // Reject finite JS numbers that overflow IEEE-754 float32 to ±Infinity (F-14 parity).
+        const f32 = Math.fround(f);
+        if (!Number.isFinite(f32)) {
+          return { ok: false, reason: `float32 の範囲を超えています: ${raw}` };
+        }
+        ENCODE_DV.setFloat32(0, f32, true);
       }
       // Little-endian bytes -> the integer the CSV/log convention uses.
       let bits = 0n;
       for (let i = width - 1; i >= 0; i--) {
-        bits = (bits << 8n) | BigInt(new Uint8Array(buf)[i] as number);
+        bits = (bits << 8n) | BigInt(ENCODE_U8[i]!);
       }
       return { ok: true, bits: bits.toString(10), note: `float ${f} → 0x${bits.toString(16)}` };
     }
@@ -337,23 +427,24 @@ export function encodeWriteValue(
           `列挙子 ${raw}`,
         );
       }
-      if (!/^[+-]?\d+$/.test(raw)) {
+      const parsed = parseIntegerInput(raw);
+      if (parsed === undefined) {
         const names = (meta.enumerators ?? []).map((e) => e.name).join(", ");
         return {
           ok: false,
           reason: `enum には名前か整数を入力してください (${names === "" ? "列挙子なし" : names}): ${raw}`,
         };
       }
-      return asUnsigned(BigInt(raw), "値");
+      return encodeInt(parsed, meta.signed, meta.type);
     }
     case "string": {
-      const bytes = new TextEncoder().encode(raw);
+      const bytes = ENCODE_UTF8.encode(raw);
       if (bytes.length > width) {
         return { ok: false, reason: `文字列は ${width} バイトに収まりません (${bytes.length} バイト)` };
       }
       let bits = 0n;
       for (let i = bytes.length - 1; i >= 0; i--) {
-        bits = (bits << 8n) | BigInt(bytes[i] as number);
+        bits = (bits << 8n) | BigInt(bytes[i]!);
       }
       return { ok: true, bits: bits.toString(10), note: `"${raw}" → ${bytes.length} バイト` };
     }
@@ -371,17 +462,11 @@ export function encodeWriteValue(
       return { ok: false, reason: `bitfield への直接書き込みは未対応 (隣接ビットの保存が必要なため): ${meta.type}` };
     }
     default: {
-      if (!/^[+-]?\d+$/.test(raw)) {
+      const parsed = parseIntegerInput(raw);
+      if (parsed === undefined) {
         return { ok: false, reason: `整数を入力してください (${meta.type}): ${raw}` };
       }
-      let v = BigInt(raw);
-      if (v < 0n) {
-        if (!meta.signed) {
-          return { ok: false, reason: `${meta.type} は符号なしです: ${raw}` };
-        }
-        v += limit; // two's complement
-      }
-      return asUnsigned(v, "値");
+      return encodeInt(parsed, meta.signed, meta.type);
     }
   }
 }

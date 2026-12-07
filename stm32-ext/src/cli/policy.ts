@@ -8,12 +8,11 @@
 // Pure and vscode-free: every side effect (prompt, stderr, file append) is
 // injected, so unit tests drive every branch without a TTY or filesystem.
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
-  auditLine,
   decideWrite,
   isMotorDrivePath,
   MOTOR_DRIVE_WARNING,
@@ -23,6 +22,26 @@ import {
 
 /** Keep the last N audit lines; the log must not grow without bound. */
 export const MAX_AUDIT_LINES = 5000;
+
+interface AuditStatCache {
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly lines: number;
+}
+
+const auditCache = new Map<string, AuditStatCache>();
+const MAX_AUDIT_CACHE_ENTRIES = 16;
+
+function setAuditCache(file: string, entry: AuditStatCache): void {
+  if (auditCache.size >= MAX_AUDIT_CACHE_ENTRIES && !auditCache.has(file)) {
+    const oldest = auditCache.keys().next().value;
+    if (oldest !== undefined) {
+      auditCache.delete(oldest);
+    }
+  }
+  auditCache.set(file, entry);
+}
 
 /** Directory the CLI may write to. Nothing outside it is ever touched. */
 export function defaultAuditDir(): string {
@@ -71,15 +90,73 @@ export function buildWriteInput(
  * Exported so tests can point it at a temp dir instead of the real log.
  */
 export function appendAuditToFile(line: string, file: string): void {
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, line + "\n", "utf8");
-  const raw = readFileSync(file, "utf8");
-  const lines = raw.split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
+  const entryBuf = Buffer.from(line + "\n", "utf8");
+  let addedLines = 0;
+  for (let i = 0; i < entryBuf.length; i++) {
+    if (entryBuf[i] === 0x0a) {
+      addedLines++;
+    }
   }
-  if (lines.length > MAX_AUDIT_LINES) {
-    writeFileSync(file, lines.slice(-MAX_AUDIT_LINES).join("\n") + "\n", "utf8");
+
+  let beforeStat: ReturnType<typeof statSync> | undefined;
+  try {
+    beforeStat = statSync(file);
+  } catch {
+    beforeStat = undefined;
+  }
+
+  if (beforeStat === undefined) {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, entryBuf);
+    if (addedLines <= MAX_AUDIT_LINES) {
+      const after = statSync(file);
+      setAuditCache(file, { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs, lines: addedLines });
+      return;
+    }
+  } else {
+    const cached = auditCache.get(file);
+    appendFileSync(file, entryBuf);
+    if (
+      cached !== undefined
+      && cached.ino === beforeStat.ino
+      && cached.size === beforeStat.size
+      && cached.mtimeMs === beforeStat.mtimeMs
+      && cached.lines + addedLines <= MAX_AUDIT_LINES
+    ) {
+      const after = statSync(file);
+      setAuditCache(file, {
+        ino: after.ino,
+        size: after.size,
+        mtimeMs: after.mtimeMs,
+        lines: cached.lines + addedLines,
+      });
+      return;
+    }
+  }
+
+  // Slow path: cache miss or truncation boundary reached. Scan raw bytes from
+  // the end to avoid splitting the entire file into JS strings.
+  const buf = readFileSync(file);
+  const end = buf.length > 0 && buf[buf.length - 1] === 0x0a ? buf.length - 1 : buf.length;
+  let seenNewlines = 0;
+  let trimStart = -1;
+  for (let i = end - 1; i >= 0; i--) {
+    if (buf[i] === 0x0a) {
+      seenNewlines++;
+      if (seenNewlines === MAX_AUDIT_LINES) {
+        trimStart = i + 1;
+        break;
+      }
+    }
+  }
+  if (trimStart >= 0) {
+    writeFileSync(file, buf.subarray(trimStart));
+    const after = statSync(file);
+    setAuditCache(file, { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs, lines: MAX_AUDIT_LINES });
+  } else {
+    const totalLines = buf.length === 0 ? 0 : seenNewlines + 1;
+    const after = statSync(file);
+    setAuditCache(file, { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs, lines: totalLines });
   }
 }
 
@@ -89,9 +166,19 @@ export function appendAuditToFile(line: string, file: string): void {
 function defaultPrompt(question: string): Promise<string> {
   return new Promise((resolve) => {
     const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let settled = false;
+    rl.on("close", () => {
+      if (!settled) {
+        settled = true;
+        resolve("");
+      }
+    });
     rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer);
+      if (!settled) {
+        settled = true;
+        rl.close();
+        resolve(answer);
+      }
     });
   });
 }

@@ -185,7 +185,7 @@ export function renderSidebar(
     log: logSection(state),
   };
   const sections = SIDEBAR_SECTIONS.map((s, i) =>
-    `<section data-section="${s.id}"><h2><span class="step" aria-hidden="true">${i + 1}</span>${s.title}</h2>${body[s.id]}</section>`).join("");
+    `<section data-section="${s.id}"><h2><span class="step" aria-hidden="true">${i + 1}</span>${s.title}<span class="chev" aria-hidden="true">▾</span></h2>${body[s.id]}</section>`).join("");
   // fontPx is a pure presentation input: the host passes stm32ext.uiFontPx so
   // the size is user-adjustable, and every fixed column in the CSS is derived
   // from it. It is a parameter rather than a global read so the HTML stays a
@@ -225,8 +225,14 @@ export const SIDEBAR_CSS = `<style>`
   + `.launch a.btn.primary{background:var(--vscode-button-background,#0e639c);border-color:transparent}`
   + `.launch a.btn.primary:hover{filter:brightness(1.12)}`
   + `section{background:rgba(127,127,127,.07);border:1px solid rgba(127,127,127,.22);border-radius:10px;padding:10px 12px 12px;margin:0 0 10px}`
-  + `h2{font-size:.82em;font-weight:700;margin:0 0 8px;letter-spacing:.1em;opacity:.92;display:flex;align-items:center;gap:8px}`
+  + `h2{font-size:.82em;font-weight:700;margin:0 0 8px;letter-spacing:.1em;opacity:.92;display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none}`
   + `h2::after{content:"";flex:1 1 auto;height:1px;background:rgba(127,127,127,.25)}`
+  + `h2 .chev{font-size:.9em;opacity:.65;transition:transform .14s ease}`
+  + `section[data-collapsed="1"] h2{margin-bottom:0}`
+  + `section[data-collapsed="1"] h2 .chev{transform:rotate(-90deg)}`
+  + `section[data-collapsed="1"] > :not(h2){display:none}`
+  + `.rm-s{margin:0;padding:0 6px;min-height:20px;line-height:1.2;font-size:.85em;border-radius:999px;background:transparent;opacity:.6}`
+  + `.rm-s:hover{opacity:1;background:rgba(241,76,76,.22);color:var(--vscode-testing-iconFailed,#f14c4c)}`
   + `.step{display:inline-flex;align-items:center;justify-content:center;min-width:1.4em;height:1.4em;padding:0 .35em;border-radius:999px;background:var(--vscode-textLink-foreground,#3794ff);color:#fff;font-size:.85em;font-weight:700;line-height:1}`
   + `a.btn.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}`
   + `.ctrls{display:flex;flex-wrap:wrap;gap:0}`
@@ -306,27 +312,47 @@ export const SIDEBAR_SCRIPT: string = [
   "// ------------------------------------------------------------------ decode",
   "// spec 3.4. One place, reused by the graph section's value column.",
   "const HEX = /^\\s*0x([0-9a-fA-F]+)\\s*$/;",
+  "const F_BUF = new ArrayBuffer(8), F_U8 = new Uint8Array(F_BUF), F_DV = new DataView(F_BUF);",
+  "const UTF8_DEC = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;",
   "const rawHex = (s) => { const m = HEX.exec(String(s)); return m ? '0x' + m[1] : String(s); };",
-  "const bigOf = (s) => { const m = HEX.exec(String(s)); if (!m) return null; try { return BigInt('0x' + m[1]); } catch (e) { return null; } };",
-  "const hexSize = (s) => { const m = HEX.exec(String(s)); return m ? Math.max(1, Math.ceil(m[1].length / 2)) : 4; };",
-  "const leBytes = (v, n) => { const b = new Uint8Array(n); for (let i = 0; i < n; i += 1) b[i] = Number((v >> BigInt(i * 8)) & 255n); return b; };",
-  "const utf8 = (b) => { try { return new TextDecoder('utf-8').decode(b); } catch (e) { let s = ''; for (let i = 0; i < b.length; i += 1) s += String.fromCharCode(b[i]); return s; } };",
+  "const leBytes = (v, n) => { const b = n <= 8 ? F_U8.subarray(0, n) : new Uint8Array(n); let r = v; for (let i = 0; i < n; i += 1) { b[i] = Number(r & 255n); r = r >> 8n; } return b; };",
+  "const utf8 = (b) => { if (UTF8_DEC) { try { return UTF8_DEC.decode(b); } catch (e) {} } let s = ''; for (let i = 0; i < b.length; i += 1) s += String.fromCharCode(b[i]); return s; };",
   "const decode = (raw, m) => {",
-  "  const v = bigOf(raw);",
-  "  if (v === null) return { text: String(raw), input: String(raw), num: null };",
-  "  const size = m && m.size > 0 ? m.size : hexSize(raw);",
+  "  const hx = HEX.exec(String(raw));",
+  "  if (!hx) return { text: String(raw), input: String(raw), num: null };",
+  "  const digits = hx[1];",
+  "  const size = m && m.size > 0 ? m.size : Math.max(1, Math.ceil(digits.length / 2));",
   "  const kind = m ? String(m.kind || 'scalar') : 'unknown';",
+  "  if (digits.length <= 8 && kind !== 'bitfield' && kind !== 'enum' && kind !== 'string') {",
+  "    const u = parseInt(digits, 16) >>> 0;",
+  "    if (kind === 'bool') { const t = u !== 0; return { text: t ? 'true' : 'false', input: t ? 'true' : 'false', num: t ? 1 : 0 }; }",
+  "    if (kind === 'float' && size === 4) { F_DV.setUint32(0, u, true); const f = F_DV.getFloat32(0, true); return { text: f.toPrecision(6), input: String(f), num: Number.isFinite(f) ? f : null }; }",
+  "    if (kind === 'scalar' && m) { const n = m.signed ? (size === 4 ? (u | 0) : ((u << (32 - size * 8)) >> (32 - size * 8))) : u; const s = String(n); return { text: s, input: s, num: n }; }",
+  "  }",
+  "  let v = 0n; try { v = BigInt('0x' + digits); } catch (e) { return { text: String(raw), input: String(raw), num: null }; }",
+  "  if (kind === 'bitfield' && m) {",
+  "    const bs = m.bitSize !== undefined ? m.bitSize : m.bit_size;",
+  "    const bo = m.bitOffset !== undefined ? m.bitOffset : m.bit_offset;",
+  "    if (bs > 0) {",
+  "      const w = BigInt(bs);",
+  "      const t = (v >> BigInt(bo || 0)) & ((1n << w) - 1n);",
+  "      const sv = m.signed ? BigInt.asIntN(bs, t) : t;",
+  "      return { text: sv.toString(10), input: sv.toString(10), num: Number(sv) };",
+  "    }",
+  "  }",
   "  if (kind === 'bool') { const t = v !== 0n; return { text: t ? 'true' : 'false', input: t ? 'true' : 'false', num: t ? 1 : 0 }; }",
   "  if (kind === 'float') {",
-  "    const f = size <= 4",
-  "      ? new DataView(leBytes(v & 0xffffffffn, 4).buffer).getFloat32(0, true)",
-  "      : new DataView(leBytes(v, 8).buffer).getFloat64(0, true);",
+  "    leBytes(v, size <= 4 ? 4 : 8);",
+  "    const f = size <= 4 ? F_DV.getFloat32(0, true) : F_DV.getFloat64(0, true);",
   "    return { text: f.toPrecision(6), input: String(f), num: Number.isFinite(f) ? f : null };",
   "  }",
   "  if (kind === 'enum') {",
   "    const en = (m && m.enumerators) || [];",
-  "    for (let i = 0; i < en.length; i += 1) { if (BigInt(en[i].value) === v) return { text: en[i].name, input: en[i].name, num: Number(v) }; }",
-  "    return { text: v.toString(10) + ' (unknown)', input: v.toString(10), num: Number(v) };",
+  "    const bits = Math.max(1, size * 8);",
+  "    const want = BigInt.asUintN(bits, v);",
+  "    for (let i = 0; i < en.length; i += 1) { if (BigInt.asUintN(bits, BigInt(en[i].value)) === want) return { text: en[i].name, input: en[i].name, num: Number(want) }; }",
+  "    const shown = (m && m.signed) ? BigInt.asIntN(bits, want) : want;",
+  "    return { text: shown.toString(10) + ' (unknown)', input: shown.toString(10), num: Number(shown) };",
   "  }",
   "  if (kind === 'string') {",
   "    let n = size; if (m && m.length > 0 && m.length < n) n = m.length;",
@@ -335,16 +361,7 @@ export const SIDEBAR_SCRIPT: string = [
   "    const s = utf8(b.subarray(0, end));",
   "    return { text: s === '' ? \"''\" : s, input: s, num: null };",
   "  }",
-  "  if (kind === 'bitfield' && m) {",
-  "    const bs = m.bitSize !== undefined ? m.bitSize : m.bit_size;",
-  "    const bo = m.bitOffset !== undefined ? m.bitOffset : m.bit_offset;",
-  "    if (bs > 0) {",
-  "      const w = BigInt(bs);",
-  "      const t = (v >> BigInt(bo || 0)) & ((1n << w) - 1n);",
-  "      return { text: t.toString(10), input: t.toString(10), num: Number(t) };",
-  "    }",
-  "  }",
-  "  if (!m || kind === 'unknown') return { text: rawHex(raw) + ' 型不明', input: rawHex(raw), num: null };",
+  "  if (!m || kind === 'unknown') return { text: '0x' + digits + ' 型不明', input: '0x' + digits, num: null };",
   "  const d = m.signed ? BigInt.asIntN(Math.max(1, size * 8), v) : v;",
   "  return { text: d.toString(10), input: d.toString(10), num: Number(d) };",
   "};",
@@ -455,11 +472,13 @@ export const SIDEBAR_SCRIPT: string = [
   "  staged.clear();",
   "};",
   "const stageSamples = (arr) => {",
+  "  if (series.size === 0) return;",
+  "  let hit = false;",
   "  for (let i = 0; i < arr.length; i += 1) {",
   "    const s = arr[i];",
-  "    if (s && typeof s.name === 'string' && s.name !== '') staged.set(s.name, s);",
+  "    if (s && typeof s.name === 'string' && series.has(s.name)) { staged.set(s.name, s); hit = true; }",
   "  }",
-  "  if (sampleTimer !== 0) return;",
+  "  if (!hit || sampleTimer !== 0) return;",
   "  if (typeof setTimeout !== 'function') { flushStaged(); return; }",
   "  const wait = SAMPLE_FLUSH_MS - (Date.now() - sampleFlushAt);",
   "  if (wait <= 0) { flushStaged(); return; }",
@@ -505,7 +524,10 @@ export const SIDEBAR_SCRIPT: string = [
   "    vv.className = 'vv'; vv.textContent = lastValue.get(name) || '—';",
   "    const stt = document.createElement('span');",
   "    stt.className = 'st'; stt.textContent = info.visible ? '表示' : '非表示';",
-  "    li.appendChild(dot); li.appendChild(nm); li.appendChild(vv); li.appendChild(stt);",
+  "    const rm = document.createElement('button');",
+  "    rm.className = 'rm-s'; rm.textContent = '\u00d7'; rm.title = name + ' をグラフから削除';",
+  "    rm.addEventListener('click', (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); post('graph-remove', { name: name }); });",
+  "    li.appendChild(dot); li.appendChild(nm); li.appendChild(vv); li.appendChild(stt); li.appendChild(rm);",
   "    box.appendChild(li);",
   "  });",
   "};",
@@ -698,7 +720,20 @@ export const SIDEBAR_SCRIPT: string = [
   "onClick('live-add-watch', () => post('live-add-watch'));",
   "onClick('live-pause-toggle', () => post(st.live === 'paused' ? 'live-resume' : 'live-pause'));",
   "onClick('log-clear', () => { logBuf = []; renderLog(); post('log-clear'); });",
-  "onClick('log-copy', () => { const t = logNode ? (logNode.textContent || '') : ''; if (t && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).catch(() => {}); } });",
+  "onClick('log-copy', () => { const t = logNode ? (logNode.textContent || '') : ''; if (t && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(() => { const b = el('log-copy'); if (b) { b.textContent = 'コピー済 ✓'; if (typeof setTimeout === 'function') setTimeout(() => { b.textContent = 'コピー'; }, 1200); } }).catch(() => {}); } });",
+  "// Collapsible sections with state persistence via vscode.getState/setState.",
+  "const savedState = (vscode && typeof vscode.getState === 'function' ? vscode.getState() : null) || {};",
+  "const collapsedSec = Object.assign({}, savedState.collapsed || {});",
+  "qa('section[data-section]').forEach((sec) => {",
+  "  const sid = sec.dataset ? sec.dataset.section : '';",
+  "  if (sid && collapsedSec[sid]) sec.dataset.collapsed = '1';",
+  "  const h = sec.querySelector ? sec.querySelector('h2') : null;",
+  "  if (h) h.addEventListener('click', () => {",
+  "    const next = sec.dataset.collapsed === '1' ? '0' : '1';",
+  "    sec.dataset.collapsed = next;",
+  "    if (sid) { collapsedSec[sid] = next === '1'; if (vscode && typeof vscode.setState === 'function') vscode.setState({ collapsed: collapsedSec }); }",
+  "  });",
+  "});",
   "const graphName = () => String((gi ? gi.value : '') || '').trim();",
   // Series selection is the host's QuickPick (`var-pick`), the same route the
   // graph panel and the variable tab use: the host expands a picked group

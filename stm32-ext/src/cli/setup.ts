@@ -93,7 +93,7 @@ async function importProbe(
 ): Promise<boolean> {
   try {
     const r = await run(python, ["-c", `import ${module}`], 30_000);
-    return r.exitCode === 0;
+    return r.exitCode === 0 && r.timedOut !== true;
   } catch {
     return false;
   }
@@ -125,7 +125,7 @@ export async function runSetup(deps?: SetupDeps | undefined): Promise<SetupResul
   // an unbuilt venv simply means everything is missing.
   const probePython = sidecarPython(venvDir, platform, exists);
   const missing: string[] = [];
-  if (probePython !== "python3") {
+  if (wasBuilt && probePython !== "python3") {
     for (const t of SETUP_TOOLS) {
       if (!(await importProbe(run, probePython, t.module))) {
         missing.push(t.tool);
@@ -153,7 +153,22 @@ export async function runSetup(deps?: SetupDeps | undefined): Promise<SetupResul
     };
   }
 
-  const ensured = await ensureVenv(venvDir, systemPython, run, platform, 300_000, exists);
+  let ensured: Awaited<ReturnType<typeof ensureVenv>>;
+  try {
+    ensured = await ensureVenv(venvDir, systemPython, run, platform, 300_000, exists);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      venvDir,
+      python,
+      created: false,
+      missing,
+      installed: [],
+      skipped,
+      detail: `${systemPython} -m venv failed: ${detail}; the system interpreter (${systemPython}) will continue to be used`,
+    };
+  }
   if (ensured.python === undefined) {
     return {
       ok: false,
@@ -166,7 +181,22 @@ export async function runSetup(deps?: SetupDeps | undefined): Promise<SetupResul
       detail: `${ensured.result.detail}; the system interpreter (${systemPython}) will continue to be used`,
     };
   }
-  const installed = await installPackages(ensured.python, plan.packages, run);
+  let installed: Awaited<ReturnType<typeof installPackages>>;
+  try {
+    installed = await installPackages(ensured.python, plan.packages, run);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      venvDir,
+      python,
+      created: !wasBuilt,
+      missing,
+      installed: [],
+      skipped,
+      detail: `pip install failed: ${detail}`,
+    };
+  }
   if (!installed.ok) {
     return {
       ok: false,

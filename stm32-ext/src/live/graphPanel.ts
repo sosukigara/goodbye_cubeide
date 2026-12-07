@@ -85,7 +85,10 @@ const GRAPH_CSS = `<style>`
   + `table.read th{font-weight:700;font-size:.8em;letter-spacing:.08em;text-align:right;padding:7px 10px;background:rgba(127,127,127,.08)}`
   + `table.read th:first-child{text-align:left}`
   + `table.read td{padding:5px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44%}`
-  + `table.read tbody tr:hover td{background:rgba(127,127,127,.09)}`
+  + `table.read tbody tr:hover td,table.read tr[data-gen="1"]:hover td{background:rgba(127,127,127,.09)}`
+  + `table.read tr[data-gen="1"]{cursor:pointer;transition:opacity .12s ease}`
+  + `table.read tr[data-spotlight="true"] td{background:rgba(55,148,255,.14)}`
+  + `table.read tr[data-spotlight="dim"]{opacity:.45}`
   + `td.n{width:auto}`
   + `td.v{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;text-align:right;width:104px;font-weight:600}`
   + `td.u{width:64px;text-align:right}`
@@ -94,6 +97,7 @@ const GRAPH_CSS = `<style>`
   + `.note{opacity:.75}`
   + `footer{display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;font-size:.85em;opacity:.8;margin-top:4px}`
   + `footer .stat{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums}`
+  + `footer .keys{margin-left:auto;font-family:var(--vscode-editor-font-family,monospace);font-size:.92em}`
   + `::-webkit-scrollbar{width:10px;height:10px}`
   + `::-webkit-scrollbar-thumb{background:rgba(127,127,127,.35);border-radius:999px;border:2px solid transparent;background-clip:content-box}`
   + `::-webkit-scrollbar-track{background:transparent}`
@@ -115,6 +119,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // widest window x fastest poll rate + one prune batch, so it can never be
   // shorter than the window the user selected. prune() below also drops the
   // stale prefix on every sample, so a narrower window costs less than the cap.
+  + `const WINDOWS = __GRAPH_WINDOWS__;`
   + `const MAX_POINTS = __MAX_POINTS__;`
   + `const PRUNE_BATCH = __PRUNE_BATCH__;`
   // Enum lanes under the numeric plot: four is as many as stay legible in the
@@ -147,7 +152,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `}`
   // DWARF carries no unit, so the unit is derived from the symbol suffix.
   + `const UNITS = [['_khz', 'kHz'], ['_hz', 'Hz'], ['_ms', 'ms'], ['_us', 'us'], ['_ns', 'ns'], ['_pct', '%'], ['_percent', '%'], ['_degc', 'degC'], ['_celsius', 'degC'], ['_temp', 'degC'], ['_volt', 'V'], ['_voltage', 'V'], ['_current', 'A'], ['_amps', 'A'], ['_rpm', 'rpm'], ['_mm', 'mm']];`
-  + `const G = { series: new Map(), order: [], types: new Map(), windowMs: __DEFAULT_WINDOW_MS__, queued: 0, readoutQueued: 0, dpr: 0 };`
+  + `const G = { series: new Map(), order: [], types: new Map(), windowMs: __DEFAULT_WINDOW_MS__, queued: 0, readoutQueued: 0, dpr: 0, spotlight: null };`
   + `const canvas = q('[data-testid="graph-canvas"]');`
   + `const wrap = q('[data-testid="graph-wrap"]');`
   + `const legend = q('[data-testid="graph-selected"]');`
@@ -246,25 +251,56 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` const s = UTF8_DEC ? UTF8_DEC.decode(b.subarray(0, end)) : '';`
   + ` return s === '' ? '(空)' : s;`
   + `}`
+  + `let TS_PREFIX = '', TS_UTC = false, TS_BASE = NaN;`
+  + `function parseTs(str) {`
+  + ` if (typeof str !== 'string') return NaN;`
+  + ` const len = str.length;`
+  + ` const isUtc = len === 24 && str.charCodeAt(23) === 90;`
+  + ` if ((isUtc || len === 23) && str.charCodeAt(19) === 46 && str.charCodeAt(10) === 84 && str.charCodeAt(13) === 58 && str.charCodeAt(16) === 58) {`
+  + `  const d0 = str.charCodeAt(20) - 48, d1 = str.charCodeAt(21) - 48, d2 = str.charCodeAt(22) - 48;`
+  + `  if (d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9) {`
+  + `   if (TS_UTC !== isUtc || TS_PREFIX === '' || !str.startsWith(TS_PREFIX)) {`
+  + `    const p = str.slice(0, 19);`
+  + `    const b = Date.parse(isUtc ? p + 'Z' : p);`
+  + `    if (!Number.isFinite(b)) return Date.parse(str);`
+  + `    TS_PREFIX = p; TS_UTC = isUtc; TS_BASE = b;`
+  + `   }`
+  + `   return TS_BASE + d0 * 100 + d1 * 10 + d2;`
+  + `  }`
+  + ` }`
+  + ` return Date.parse(str);`
+  + `}`
   + `function lowerBound(pts, t) { let lo = 0, hi = pts.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid].t < t) lo = mid + 1; else hi = mid; } return lo; }`
+  + `function nearestIdx(pts, t) {`
+  + ` const idx = lowerBound(pts, t);`
+  + ` if (idx <= 0) return 0;`
+  + ` if (idx >= pts.length) return pts.length - 1;`
+  + ` return (t - pts[idx - 1].t) <= (pts[idx].t - t) ? idx - 1 : idx;`
+  + `}`
+  + `function enumLabel(s, ord) {`
+  + ` const en = (s.meta && Array.isArray(s.meta.enumerators)) ? s.meta.enumerators : [];`
+  + ` if (ord >= 0 && ord < en.length && en[ord] && typeof en[ord].name === 'string') return en[ord].name;`
+  + ` return s.lastLabel || String(ord);`
+  + `}`
   + `function seriesFor(name) {`
   + ` let s = G.series.get(name);`
   + ` if (s) return s;`
   + ` const meta = G.types.get(name) || null;`
   + ` s = { name: name, color: PALETTE[G.order.length % PALETTE.length], visible: true, kind: kindOf(meta), meta: meta,`
-  + `  pts: [], mono: true, min: 0, max: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
+  + `  pts: [], mono: true, min: 0, max: 0, sum: 0, avg: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
   + ` G.series.set(name, s);`
   + ` G.order.push(name);`
   + ` return s;`
   + `}`
-  // Min/max is maintained on append; the full pass only runs after a prune has
-  // invalidated it. No Math.min(...pts) spread, no per-point array.
+  // Min/max/sum/avg is maintained on append; the full pass only runs after a
+  // prune has invalidated it. No Math.min(...pts) spread, no per-point array.
   + `function ensureRange(s) {`
   + ` if (!s.dirty) return;`
-  + ` let lo = Infinity, hi = -Infinity;`
-  + ` for (let i = 0; i < s.pts.length; i += 1) { const v = s.pts[i].v; if (v < lo) lo = v; if (v > hi) hi = v; }`
-  + ` s.hasRange = s.pts.length > 0;`
-  + ` s.min = lo; s.max = hi;`
+  + ` let lo = Infinity, hi = -Infinity, sum = 0;`
+  + ` const n = s.pts.length;`
+  + ` for (let i = 0; i < n; i += 1) { const v = s.pts[i].v; if (v < lo) lo = v; if (v > hi) hi = v; sum += v; }`
+  + ` s.hasRange = n > 0;`
+  + ` s.min = lo; s.max = hi; s.sum = sum; s.avg = n > 0 ? sum / n : 0;`
   + ` s.dirty = false;`
   + `}`
   + `function prune(s, t) {`
@@ -284,14 +320,14 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` if (!s) return;`
   + ` const d = decode(sm.name, sm.value);`
   + ` s.lastLabel = d.label;`
-  + ` const t = Date.parse(sm.timestamp);`
+  + ` const t = parseTs(sm.timestamp);`
   + ` if (!d.plottable && s.kind !== 'enum') return;`
   + ` if (!(t > 0)) return;`
   + ` if (s.pts.length > 0 && t < s.pts[s.pts.length - 1].t) s.mono = false;`
   + ` s.pts.push({ t: t, v: d.v });`
   + ` if (!s.dirty) {`
-  + `  if (!s.hasRange) { s.min = d.v; s.max = d.v; s.hasRange = true; }`
-  + `  else { if (d.v < s.min) s.min = d.v; if (d.v > s.max) s.max = d.v; }`
+  + `  if (!s.hasRange) { s.min = d.v; s.max = d.v; s.sum = d.v; s.avg = d.v; s.hasRange = true; }`
+  + `  else { if (d.v < s.min) s.min = d.v; if (d.v > s.max) s.max = d.v; s.sum += d.v; s.avg = s.sum / s.pts.length; }`
   + ` }`
   + ` prune(s, t);`
   + `}`
@@ -385,6 +421,16 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const back = (xLast - (x0 + (spanX * k) / 4)) / 1000;`
   + `  ctx.fillText(back === 0 ? '0.0s' : '-' + back.toFixed(spanSec < 2 ? 2 : 1) + 's', clamp(x - 10, plotLeft, plotRight - 34), plotBottom + 13);`
   + ` }`
+  + ` if (yMin < 0 && yMax > 0) {`
+  + `  const y0 = Math.round(yOf(0)) + 0.5;`
+  + `  ctx.save();`
+  + `  ctx.strokeStyle = AXIS_TEXT;`
+  + `  ctx.globalAlpha = 0.4;`
+  + `  ctx.lineWidth = 1;`
+  + `  if (ctx.setLineDash) ctx.setLineDash([4, 4]);`
+  + `  ctx.beginPath(); ctx.moveTo(plotLeft, y0); ctx.lineTo(plotRight, y0); ctx.stroke();`
+  + `  ctx.restore();`
+  + ` }`
   + ` for (let i = 0; i < nums.length; i += 1) {`
   + `  const s = nums[i];`
   + `  if (!s.hasRange) continue;`
@@ -392,8 +438,12 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  let k = lowerBound(pts, x0);`
   + `  const count = pts.length - k;`
   + `  if (count < 1) continue;`
+  + `  const dimmed = G.spotlight !== null && G.spotlight !== s.name;`
+  + `  const focused = G.spotlight !== null && G.spotlight === s.name;`
+  + `  ctx.save();`
+  + `  if (dimmed) ctx.globalAlpha = 0.25;`
   + `  ctx.strokeStyle = s.color;`
-  + `  ctx.lineWidth = 1.5;`
+  + `  ctx.lineWidth = focused ? 2.25 : 1.5;`
   + `  ctx.beginPath();`
   + `  let started = false;`
   + `  if (count <= plotW * 2) {`
@@ -405,7 +455,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  } else {`
   + `   const buckets = Math.max(64, Math.floor(plotW));`
   + `   const stepIdx = count / buckets;`
-  + `   const innerStep = stepIdx > 8 ? Math.floor(stepIdx / 4) : 1;`
+  + `   const innerStep = 1;`
   + `   for (let b = 0; b < buckets; b += 1) {`
   + `    const bStart = k + Math.floor(b * stepIdx);`
   + `    const bEnd = Math.min(pts.length, k + Math.floor((b + 1) * stepIdx));`
@@ -426,6 +476,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `   if (started) ctx.lineTo(xOf(lastP.t), clamp(yOf(lastP.v), plotTop, plotBottom));`
   + `  }`
   + `  if (started) ctx.stroke();`
+  + `  ctx.restore();`
   + ` }`
   // Enum series get their own lane under the numeric plot: a step line keyed to
   // the enumerator ordinal with the current name written at the right edge.
@@ -438,10 +489,12 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const yOrd = (v) => (v < 0 ? bot : bot - (v / ordMax) * (bot - top));`
   + `  ctx.fillStyle = GRID;`
   + `  ctx.fillRect(plotLeft, Math.round(bot) + 0.5, plotW, 1);`
+  + `  const eDim = G.spotlight !== null && G.spotlight !== s.name;`
   + `  ctx.save();`
+  + `  if (eDim) ctx.globalAlpha = 0.25;`
   + `  ctx.beginPath(); ctx.rect(plotLeft, top, plotW, bot - top); ctx.clip();`
   + `  ctx.strokeStyle = s.color;`
-  + `  ctx.lineWidth = 1.5;`
+  + `  ctx.lineWidth = (G.spotlight !== null && G.spotlight === s.name) ? 2.25 : 1.5;`
   + `  ctx.beginPath();`
   + `  let py = null, started = false, lastX = 0;`
   + `  const eStart = s.mono ? lowerBound(s.pts, x0) : 0;`
@@ -462,40 +515,65 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` }`
   + ` if (G.hoverX !== null && G.hoverX >= plotLeft && G.hoverX <= plotRight && vis.length > 0 && spanX > 0) {`
   + `  const hx = Math.round(G.hoverX) + 0.5;`
+  + `  const crossBot = laneN ? (plotBottom + 6 + laneN * LANE_H - 4) : plotBottom;`
   + `  ctx.save();`
   + `  ctx.strokeStyle = AXIS_TEXT;`
   + `  ctx.globalAlpha = 0.45;`
   + `  ctx.lineWidth = 1;`
-  + `  ctx.beginPath(); ctx.moveTo(hx, plotTop); ctx.lineTo(hx, plotBottom); ctx.stroke();`
+  + `  ctx.beginPath(); ctx.moveTo(hx, plotTop); ctx.lineTo(hx, crossBot); ctx.stroke();`
   + `  ctx.globalAlpha = 1;`
   + `  const ht = x0 + ((G.hoverX - plotLeft) / plotW) * spanX;`
   + `  const backSec = Math.max(0, (xLast - ht) / 1000);`
   + `  const tipLines = ['t = -' + backSec.toFixed(2) + 's'];`
   + `  const tipColors = [AXIS_TEXT];`
-  + `  for (let i = 0; i < nums.length && tipLines.length < 10; i += 1) {`
+  + `  for (let i = 0; i < nums.length && tipLines.length < 12; i += 1) {`
   + `   const s = nums[i];`
   + `   if (!s.pts.length) continue;`
-  + `   const idx = Math.min(s.pts.length - 1, lowerBound(s.pts, ht));`
-  + `   const pt = s.pts[idx];`
+  + `   const pt = s.pts[nearestIdx(s.pts, ht)];`
   + `   const py = clamp(yOf(pt.v), plotTop, plotBottom);`
   + `   ctx.fillStyle = s.color;`
-  + `   ctx.beginPath(); ctx.arc(xOf(pt.t), py, 3, 0, Math.PI * 2); ctx.fill();`
-  + `   tipLines.push(s.name + ': ' + fmtValue(pt.v, s.kind));`
+  + `   if (ctx.arc) { ctx.beginPath(); ctx.arc(xOf(pt.t), py, 3, 0, Math.PI * 2); ctx.fill(); }`
+  + `   tipLines.push(s.name + ': ' + fmtValue(pt.v, s.kind) + '  (avg ' + fmtValue(s.avg, s.kind) + ', \u0394 ' + fmtValue(s.max - s.min, s.kind) + ')');`
   + `   tipColors.push(s.color);`
   + `  }`
-  + `  const boxW = Math.min(plotW - 12, 240);`
+  + `  for (let i = 0; i < enums.length && tipLines.length < 12; i += 1) {`
+  + `   const s = enums[i];`
+  + `   if (!s.pts.length) continue;`
+  + `   const pt = s.pts[nearestIdx(s.pts, ht)];`
+  + `   tipLines.push(s.name + ': ' + enumLabel(s, pt.v));`
+  + `   tipColors.push(s.color);`
+  + `  }`
+  + `  const boxW = Math.min(plotW - 12, 320);`
   + `  const boxH = tipLines.length * 15 + 10;`
   + `  const boxX = (hx + 10 + boxW <= plotRight) ? hx + 10 : Math.max(plotLeft + 4, hx - 10 - boxW);`
   + `  const boxY = plotTop + 6;`
   + `  ctx.fillStyle = 'rgba(24,24,28,0.88)';`
   + `  ctx.fillRect(boxX, boxY, boxW, boxH);`
   + `  ctx.strokeStyle = GRID;`
-  + `  ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW, boxH);`
+  + `  if (ctx.strokeRect) ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW, boxH);`
   + `  ctx.textAlign = 'left';`
   + `  for (let i = 0; i < tipLines.length; i += 1) {`
   + `   ctx.fillStyle = tipColors[i];`
   + `   ctx.fillText(tipLines[i], boxX + 8, boxY + 12 + i * 15, boxW - 16);`
   + `  }`
+  + `  ctx.restore();`
+  + ` }`
+  + ` if (G.frozen) {`
+  + `  const badge = '\u23f8 一時停止中 — Space で再開';`
+  + `  ctx.save();`
+  + `  ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';`
+  + `  const tw = ctx.measureText ? ctx.measureText(badge).width : badge.length * 9;`
+  + `  const bw = tw + 20, bh = 24;`
+  + `  const bx = plotLeft + (plotW - bw) / 2, by = plotTop + 8;`
+  + `  ctx.fillStyle = 'rgba(20,24,32,0.88)';`
+  + `  ctx.strokeStyle = '#3794ff';`
+  + `  ctx.lineWidth = 1.25;`
+  + `  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 12); ctx.fill(); ctx.stroke(); }`
+  + `  else { ctx.fillRect(bx, by, bw, bh); if (ctx.strokeRect) ctx.strokeRect(bx + 0.5, by + 0.5, bw, bh); }`
+  + `  ctx.fillStyle = '#ffffff';`
+  + `  ctx.textAlign = 'center';`
+  + `  ctx.textBaseline = 'middle';`
+  + `  ctx.fillText(badge, bx + bw / 2, by + bh / 2);`
   + `  ctx.restore();`
   + ` }`
   + ` if (vis.length === 0) {`
@@ -510,8 +588,9 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // grid, and its label is drawn in the series colour just above it.
   + `function paintStatus() {`
   + ` if (!statusBox) return;`
-  + ` statusBox.textContent = '系列 ' + G.order.length + ' / 表示 ' + visible().length`
+  + ` const next = '系列 ' + G.order.length + ' / 表示 ' + visible().length`
   + `  + ' / 保持上限 ' + MAX_POINTS + '点';`
+  + ` if (statusBox.textContent !== next) statusBox.textContent = next;`
   + `}`
   + `function fail(msg) { if (errBox) { errBox.textContent = msg; errBox.className = 'err'; } }`
   + `function note(msg) { if (noteBox) { noteBox.textContent = msg; noteBox.className = 'note'; } }`
@@ -529,8 +608,11 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` G.readoutQueued = 0;`
   + ` paintReadout();`
   + `}`
-+ `function paintReadout() {`
-
+  + `function setCell(cell, next) {`
+  + ` if (cell.nodeType === 1) { if (cell.textContent !== next) cell.textContent = next; }`
+  + ` else { cell.textContent = next; }`
+  + `}`
+  + `function paintReadout() {`
   + ` let shared = '', mixed = false;`
   + ` for (let i = 0; i < G.order.length; i += 1) {`
   + `  const s = G.series.get(G.order[i]);`
@@ -539,12 +621,19 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  if (!s.row) continue;`
   + `  ensureRange(s);`
   + `  const numeric = s.kind !== 'enum' && s.kind !== 'string' && s.hasRange;`
-  + `  s.row.min.textContent = numeric ? fmtValue(s.min, s.kind) : '-';`
-  + `  s.row.max.textContent = numeric ? fmtValue(s.max, s.kind) : '-';`
-  + `  s.row.last.textContent = s.lastLabel === '' ? '-' : s.lastLabel;`
-  + `  s.row.unit.textContent = u;`
+  + `  setCell(s.row.min, numeric ? fmtValue(s.min, s.kind) : '-');`
+  + `  setCell(s.row.max, numeric ? fmtValue(s.max, s.kind) : '-');`
+  + `  setCell(s.row.last, s.lastLabel === '' ? '-' : s.lastLabel);`
+  + `  setCell(s.row.unit, u);`
+  + `  if (s.row.tr) {`
+  + `   const tip = numeric`
+  + `    ? (s.name + '  AVG: ' + fmtValue(s.avg, s.kind) + '  \u0394: ' + fmtValue(s.max - s.min, s.kind) + '  (' + s.pts.length + '点)')`
+  + `    : s.name;`
+  + `   if (s.row.tr.title !== tip) s.row.tr.title = tip;`
+  + `  }`
   + ` }`
-  + ` if (unitBox) unitBox.textContent = mixed ? '(単位混在)' : shared;`
+  + ` const nextUnit = mixed ? '(単位混在)' : shared;`
+  + ` if (unitBox && unitBox.textContent !== nextUnit) unitBox.textContent = nextUnit;`
   + `}`
   + `function toggle(name) {`
   + ` const s = G.series.get(name);`
@@ -553,9 +642,18 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` if (s.li) s.li.setAttribute('data-visible', s.visible ? 'true' : 'false');`
   + ` schedule();`
   + `}`
+  + `function toggleSpotlight(name) {`
+  + ` G.spotlight = G.spotlight === name ? null : name;`
+  + ` for (let i = 0; i < G.order.length; i += 1) {`
+  + `  const s = G.series.get(G.order[i]);`
+  + `  if (s && s.row && s.row.tr) s.row.tr.setAttribute('data-spotlight', G.spotlight === s.name ? 'true' : (G.spotlight ? 'dim' : 'false'));`
+  + ` }`
+  + ` schedule();`
+  + `}`
   + `function dropSeries(names) {`
   + ` for (let i = 0; i < names.length; i += 1) G.series.delete(names[i]);`
   + ` G.order = G.order.filter((n) => G.series.has(n));`
+  + ` if (G.spotlight && !G.series.has(G.spotlight)) G.spotlight = null;`
   + `}`
   + `function rebuild() {`
   + ` legend.textContent = '';`
@@ -581,7 +679,9 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const tr = mk('tr');`
   + `  tr.dataset.gen = '1';`
   + `  tr.setAttribute('data-name', s.name);`
-  + `  const cells = {};`
+  + `  tr.setAttribute('data-spotlight', G.spotlight === s.name ? 'true' : (G.spotlight ? 'dim' : 'false'));`
+  + `  tr.addEventListener('click', () => toggleSpotlight(s.name));`
+  + `  const cells = { tr: tr };`
   + `  const put = (key, cls, text) => { const td = mk('td'); td.className = cls; td.textContent = text; tr.appendChild(td); cells[key] = td; };`
   + `  put('n', 'n', s.name);`
   + `  if (cells.n && cells.n.style) cells.n.style.boxShadow = 'inset 3px 0 0 ' + s.color;`
@@ -745,10 +845,11 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `const yLockBtn = q('[data-testid="graph-ylock"]');`
   + `const toggleYLock = () => { G.yLocked = !G.yLocked; if (G.yLocked) { G.yLockMin = G.lastYMin; G.yLockMax = G.lastYMax > G.lastYMin ? G.lastYMax : G.lastYMin + 1; } if (yLockBtn) { yLockBtn.textContent = G.yLocked ? 'Y軸: 固定' : 'Y軸: 自動'; yLockBtn.className = G.yLocked ? 'active' : ''; } note(G.yLocked ? 'Y軸スケールを固定しました' : 'Y軸オートスケールに戻しました'); schedule(); };`
   + `if (yLockBtn) yLockBtn.addEventListener('click', toggleYLock);`
-  + `if (typeof window.addEventListener === 'function') { window.addEventListener('keydown', (e) => { if (!e) return; const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : ''; if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; if (e.key === ' ') { if (e.preventDefault) e.preventDefault(); toggleFreeze(); } else if (e.key === 'y' || e.key === 'Y') { toggleYLock(); } else if (e.key >= '1' && e.key <= '5') { const wins = [1000, 5000, 10000, 30000, 60000]; const ms = wins[parseInt(e.key, 10) - 1]; if (ms) { if (winSel) winSel.value = String(ms); setWindow(ms); } } }); }`
+  + `if (typeof window.addEventListener === 'function') { window.addEventListener('keydown', (e) => { if (!e) return; const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : ''; if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; if (e.key === ' ') { if (e.preventDefault) e.preventDefault(); toggleFreeze(); } else if (e.key === 'y' || e.key === 'Y') { toggleYLock(); } else if (e.key >= '1' && e.key <= '5') { const ms = WINDOWS[parseInt(e.key, 10) - 1]; if (ms) { if (winSel) winSel.value = String(ms); setWindow(ms); } } }); }`
   + `if (canvas && typeof canvas.addEventListener === 'function') {`
   + ` canvas.addEventListener('mousemove', (e) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null; if (!r || !e) return; G.hoverX = e.clientX - r.left; schedule(); });`
   + ` canvas.addEventListener('mouseleave', () => { if (G.hoverX !== null) { G.hoverX = null; schedule(); } });`
+  + ` canvas.addEventListener('wheel', (e) => { if (!e) return; if (e.preventDefault) e.preventDefault(); let cur = WINDOWS.indexOf(G.windowMs); if (cur < 0) cur = 2; const dir = e.deltaY > 0 ? 1 : (e.deltaY < 0 ? -1 : 0); if (dir === 0) return; const nextIdx = clamp(cur + dir, 0, WINDOWS.length - 1); if (nextIdx === cur) return; const ms = WINDOWS[nextIdx]; if (winSel) winSel.value = String(ms); setWindow(ms); }, { passive: false });`
   + `}`
   + `if (picker) picker.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') pickVars(); });`
   + `if (winSel) winSel.addEventListener('change', () => setWindow(parseInt(winSel.value, 10)));`
@@ -767,6 +868,7 @@ export function graphPanelHtml(selected: readonly string[] = []): string {
     .replace(/>/g, "\\u003e");
   const script = GRAPH_SCRIPT
     .replace("__GRAPH_SEED__", seed)
+    .replace("__GRAPH_WINDOWS__", JSON.stringify(GRAPH_WINDOW_OPTIONS))
     .replace("__MAX_POINTS__", String(MAX_POINTS))
     .replace("__PRUNE_BATCH__", String(PRUNE_BATCH))
     .replace("__DEFAULT_WINDOW_MS__", String(DEFAULT_WINDOW_MS));
@@ -796,7 +898,7 @@ export function graphPanelHtml(selected: readonly string[] = []): string {
     + `<table data-testid="graph-readout" class="read"><thead><tr>`
     + `<th>NAME</th><th>MIN</th><th>MAX</th><th>LAST</th><th>UNIT</th>`
     + `</tr></thead></table>`
-    + `<footer><span data-testid="graph-status" class="stat"></span></footer>`
+    + `<footer><span data-testid="graph-status" class="stat"></span><span class="keys">Space: 一時停止 · Y: Y軸固定 · 1-5/Wheel: 時間幅</span></footer>`
     + `<script>${script}</` + `script>`
     + `</body></html>`;
 }

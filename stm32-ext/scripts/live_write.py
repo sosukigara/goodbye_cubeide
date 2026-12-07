@@ -25,7 +25,8 @@ DebugError("unsupported transfer size") for 8/16/64-bit accesses
 (pyocd/coresight/dap.py APAccessMemoryInterface), so a 1/2/8-byte member
 is spliced into the word(s) that contain it: the covering words are read,
 the member's own bytes are replaced, and the rest of each word is written
-back untouched. Nothing here halts the core.
+back untouched. Aligned 4-byte writes overwrite the whole word directly
+without a wasted read-modify-write read. Nothing here halts the core.
 """
 import json
 import queue
@@ -41,6 +42,9 @@ _ALLOWED_WIDTHS = (1, 2, 4, 8)
 
 # The one AHB-AP transfer size a Cortex-M target implements (see the docstring).
 WORD_BYTES = 4
+
+# Cortex-M 32-bit physical address space upper bound (exclusive).
+_ADDR_SPACE_END = 1 << 32
 
 
 class WriteRequestError(Exception):
@@ -106,13 +110,16 @@ def parse_request(raw, base, size_of_symbol):
         raise WriteRequestError("unsupported op")
     address = _parse_int(raw.get("address"), "address")
     size = raw.get("size", 4)
-    if size not in _ALLOWED_WIDTHS:
+    if isinstance(size, bool) or not isinstance(size, int) or size not in _ALLOWED_WIDTHS:
         raise WriteRequestError(
             f"bad size: {size!r} (a member must be "
             f"{' or '.join(str(w) for w in _ALLOWED_WIDTHS)} bytes)")
     value = _parse_int(raw.get("value"), "value")
     if size_of_symbol <= 0:
         raise WriteRequestError(f"symbol extent {size_of_symbol} is not a size")
+    if base < 0 or address < 0 or address + size > _ADDR_SPACE_END:
+        raise WriteRequestError(
+            f"address 0x{address:x}+{size} is outside the 32-bit address space")
     if not (base <= address and address + size <= base + size_of_symbol):
         raise WriteRequestError(
             f"address 0x{address:x}+{size} does not fit the declared symbol "
@@ -131,6 +138,8 @@ def _backend(probe):
 def read_member(be, address, size):
     """The member's own bytes, little-endian, out of the words that contain it."""
     word_base, byte_offset, word_count = word_span(address, size)
+    if byte_offset == 0 and size == WORD_BYTES:
+        return int(be.read32(word_base)) & 0xFFFFFFFF
     raw = 0
     for i in range(word_count):
         raw |= (int(be.read32(word_base + WORD_BYTES * i)) & 0xFFFFFFFF) << (32 * i)
@@ -138,14 +147,21 @@ def read_member(be, address, size):
 
 
 def write_member(be, address, size, value):
-    """Read-modify-write the member's bytes. Neighbouring bytes are preserved.
+    """Write the member's bytes, preserving neighbouring bytes on partial words.
 
-    Each covering word is read immediately before it is written, so writing a 1-byte
-    bool costs one extra read and leaves the other three bytes of that word alone.
+    Aligned 4-byte writes overwrite the entire word in a single bus write,
+    skipping the unnecessary read-modify-write read. Narrow (1/2-byte),
+    unaligned, and 8-byte writes read each covering word immediately before
+    writing it back so neighbouring bytes are preserved.
     """
     word_base, byte_offset, word_count = word_span(address, size)
-    shifted = value << (8 * byte_offset)
-    member_bits = ((1 << (8 * size)) - 1) << (8 * byte_offset)
+    if byte_offset == 0 and size == WORD_BYTES:
+        be.write32(word_base, value & 0xFFFFFFFF)
+        return
+    width_mask = (1 << (8 * size)) - 1
+    masked_value = value & width_mask
+    shifted = masked_value << (8 * byte_offset)
+    member_bits = width_mask << (8 * byte_offset)
     for i in range(word_count):
         word_addr = word_base + WORD_BYTES * i
         current = int(be.read32(word_addr)) & 0xFFFFFFFF
@@ -162,6 +178,13 @@ def apply_write(probe, req):
     microseconds later, which is normal and must not read as a failure.
     """
     addr, size, val = req["address"], req["size"], req["value"]
+    if isinstance(size, bool) or not isinstance(size, int) or size not in _ALLOWED_WIDTHS:
+        raise WriteRequestError(f"bad size: {size!r}")
+    if isinstance(addr, bool) or not isinstance(addr, int) or addr < 0 or addr + size > _ADDR_SPACE_END:
+        raise WriteRequestError(f"bad address: {addr!r}")
+    bits = size * 8
+    if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val < (1 << bits)):
+        raise WriteRequestError(f"value {val!r} does not fit in {bits} bits")
     be = _backend(probe)
     write_member(be, addr, size, val)
     got = read_member(be, addr, size)

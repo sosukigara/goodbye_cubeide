@@ -85,6 +85,8 @@ def _meta_int(meta, *keys, default=None):
     `bit_size` was always absent and every bitfield in the Run & Debug view
     showed the whole covering word instead of the field.
     """
+    if not isinstance(meta, dict):
+        return default
     for key in keys:
         v = meta.get(key)
         if isinstance(v, bool):
@@ -101,17 +103,22 @@ def _meta_int(meta, *keys, default=None):
 
 def decode_value(raw, meta):
     """Raw integer + leaf meta -> display string (host decoder conventions)."""
-    size = int(meta.get("size", 4) or 4)
+    meta = meta if isinstance(meta, dict) else {}
+    size = _meta_int(meta, "size", default=4)
+    if size is None or size <= 0:
+        return f"0x{int(raw):x} (型不明)"
     kind = str(meta.get("kind", "scalar") or "scalar")
     bits = size * 8
     mask = (1 << bits) - 1
-    raw &= mask
+    raw = int(raw) & mask
     bit_width = _meta_int(meta, "bitSize", "bit_size", default=0)
     # Bitfield first, like the graph panel: a 1-bit field inside a word must not
     # be read as the whole word, whatever DWARF base type it was declared with.
     if kind == "bitfield" or bit_width > 0:
         width = bit_width if bit_width > 0 else bits
         at = _meta_int(meta, "bitOffset", "bit_offset", default=0)
+        if at < 0:
+            at = 0
         field = (raw >> at) & ((1 << width) - 1)
         if bool(meta.get("signed", False)) and field >= (1 << (width - 1)):
             field -= 1 << width
@@ -122,7 +129,10 @@ def decode_value(raw, meta):
         # Enumerators may be negative (MODE_STOP = -1) while `raw` holds the
         # member's two's-complement bits: compare at the member's width.
         for e in meta.get("enumerators", []) or []:
-            if (int(e.get("value", 0)) & mask) == raw:
+            if not isinstance(e, dict):
+                continue
+            ev = _meta_int(e, "value", default=None)
+            if ev is not None and (ev & mask) == raw:
                 return str(e.get("name"))
         shown = raw
         if bool(meta.get("signed", False)) and raw >= (1 << (bits - 1)):
@@ -138,6 +148,8 @@ def decode_value(raw, meta):
                 (f,) = struct.unpack("<f", struct.pack("<I", raw))
         except struct.error:
             return f"0x{raw:x} (型不明)"
+        if not math.isfinite(f):
+            return f"0x{raw:0{size * 2}x}"
         return f"{f:.6g}"
     if kind == "string":
         data = raw.to_bytes(size, "little", signed=False)
@@ -154,9 +166,16 @@ def decode_value(raw, meta):
 
 def parse_set_value(text, meta, size):
     """User-typed text -> unsigned member integer, or (None, reason)."""
+    meta = meta if isinstance(meta, dict) else {}
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return None, f"invalid width: {size!r}"
     raw = str(text).strip()
     kind = str(meta.get("kind", "scalar") or "scalar")
-    limit = 1 << (size * 8)
+    bits = size * 8
+    limit = 1 << bits
+    bit_width = _meta_int(meta, "bitSize", "bit_size", default=0)
+    if kind == "bitfield" or bit_width > 0:
+        return None, "bitfield writes are not supported (would clobber neighbouring bits)"
     if kind == "bool":
         low = raw.lower()
         if low in ("true", "1", "yes", "on"):
@@ -164,14 +183,28 @@ def parse_set_value(text, meta, size):
         if low in ("false", "0", "no", "off"):
             return 0, ""
         return None, f"bool wants true/false, got {raw!r}"
+    if kind == "string":
+        encoded = raw.encode("utf-8")
+        if len(encoded) > size:
+            return None, f"string does not fit in {size} bytes ({len(encoded)} bytes)"
+        return int.from_bytes(encoded.ljust(size, b"\x00"), "little"), ""
     if kind == "enum":
         for e in meta.get("enumerators", []) or []:
+            if not isinstance(e, dict):
+                continue
             if str(e.get("name")) == raw:
+                ev = _meta_int(e, "value", default=None)
+                if ev is None:
+                    return None, f"enumerator {raw!r} has invalid value"
                 # A negative enumerator is stored two's complement; the
                 # encoder used to hand back -1 and then refuse it for not
                 # fitting, so MODE_STOP could never be set from the UI.
-                return int(e.get("value", 0)) & (limit - 1), ""
+                if ev < -(1 << (bits - 1)) or ev >= limit:
+                    return None, f"enumerator {raw!r} ({ev}) does not fit in {size} bytes"
+                return ev & (limit - 1), ""
     if kind == "float":
+        if size not in (4, 8):
+            return None, f"unsupported float width: {size} (4 or 8 only)"
         try:
             f = float(raw)
         except ValueError:
@@ -189,8 +222,13 @@ def parse_set_value(text, meta, size):
         v = int(raw, 0)
     except ValueError:
         return None, f"not an integer: {raw!r}"
-    if kind == "scalar" and bool(meta.get("signed", False)) and v < 0:
-        v += limit
+    if v < 0:
+        if kind in ("scalar", "enum") and bool(meta.get("signed", False)):
+            if v < -(1 << (bits - 1)):
+                return None, f"{raw!r} does not fit in signed {size} bytes"
+            v += limit
+        else:
+            return None, f"{raw!r} does not fit in unsigned {size} bytes"
     if not 0 <= v < limit:
         return None, f"{raw!r} does not fit in {size} bytes"
     return v, ""
@@ -516,13 +554,18 @@ class Adapter:
         except Exception as e:  # noqa: BLE001 - report, stay alive
             self.respond(req, False, message=str(e))
             return
+        readback_hex = result.get("readback", "?")
         err(f"[dap-write] WRITE {entry['full']}@0x{address:08x} "
             f"size={size} value={args.get('value', '')} "
-            f"readback={result.get('readback', '?')}")
+            f"readback={readback_hex}")
+        try:
+            rendered = decode_value(int(readback_hex, 16), meta)
+        except Exception:  # noqa: BLE001 - fallback if mocked readback is non-hex
+            rendered = self.entry_json(entry)["value"]
         self.event("output", {"category": "stdout",
                               "output": f"[dap] {entry['full']} = "
-                                        f"{self.entry_json(entry)['value']}\n"})
-        self.respond(req, True, {"value": self.entry_json(entry)["value"],
+                                        f"{rendered}\n"})
+        self.respond(req, True, {"value": rendered,
                                  "type": str(meta.get("type", "") or "")})
 
     def do_pause(self, req):

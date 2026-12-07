@@ -24,12 +24,16 @@ export async function spawnCli(
   let stdout = "";
   let stderr = "";
   let timedOut = false;
-  const timer = timeoutMs === undefined
-    ? undefined
-    : setTimeout(() => {
+  const timer = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? setTimeout(() => {
         timedOut = true;
-        child.kill("SIGKILL");
-      }, timeoutMs);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // process already exited or cannot be signaled
+        }
+      }, timeoutMs)
+    : undefined;
   if (timer !== undefined && typeof timer.unref === "function") {
     timer.unref();
   }
