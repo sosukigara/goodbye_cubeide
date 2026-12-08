@@ -11,6 +11,8 @@
   "cmd.selectProject.title": "STM32: Select Target Project",
   "cmd.diagnose.title": "STM32: Diagnose (Toolchain / Probe / Settings)",
   "cmd.build.title": "STM32: Build (Ninja + ccache)",
+  "cmd.openWorkbench.title": "STM32: Open STM32 Studio (Full-Width Workbench)",
+  "cmd.copyErrorLog.title": "STM32: Copy Error Log to Clipboard",
   "cmd.openBuildDiag.title": "STM32: Open Build Diagnostic Location",
   "cfg.flashTool.desc": "Flashing backend. 'pyocd' (recommended) shares the live-monitoring library with no extra vendor installer; 'cubeprogr' uses STM32_Programmer_CLI.",
   "cfg.cliPath.desc": "Path to STM32CubeProgrammer CLI (STM32_Programmer_CLI). Used only when stm32ext.flashTool is 'cubeprogr'.",

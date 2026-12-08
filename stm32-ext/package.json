@@ -102,6 +102,14 @@
         "title": "%cmd.build.title%"
       },
       {
+        "command": "stm32ext.openWorkbench",
+        "title": "%cmd.openWorkbench.title%"
+      },
+      {
+        "command": "stm32ext.copyErrorLog",
+        "title": "%cmd.copyErrorLog.title%"
+      },
+      {
         "command": "stm32ext.openBuildDiag",
         "title": "%cmd.openBuildDiag.title%"
       }
@@ -129,6 +137,11 @@
         "command": "stm32ext.showVariables",
         "key": "ctrl+alt+v",
         "mac": "cmd+alt+v"
+      },
+      {
+        "command": "stm32ext.openWorkbench",
+        "key": "ctrl+alt+s",
+        "mac": "cmd+alt+s"
       },
       {
         "command": "stm32ext.showGraph",

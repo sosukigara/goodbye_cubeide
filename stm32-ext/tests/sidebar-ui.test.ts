@@ -1230,3 +1230,77 @@ describe("sidebar: inline struct live watch tree & audit fixes", () => {
     expect(b.posted).toEqual([{ kind: "build-run" }]);
   });
 });
+
+describe("sidebar: error log copy buttons & workbench launcher", () => {
+  it("reveals and copies build, flash, live, and log-extracted error logs with feedback", () => {
+    const b = boot();
+    // Workbench launcher present in hero
+    expect(b.$('[data-testid="workbench-open"]')?.getAttribute("href")).toBe("command:stm32ext.openWorkbench");
+
+    // Seed mixed log lines
+    b.send({ kind: "log-append", lines: ["[info] build started", "src/main.c:10: error: missing ';'", "[ok] done", "USBError: timeout"] });
+
+    // 1. Build error copy
+    const bce = b.$('[data-testid="build-copy-error"]');
+    expect(bce?.hidden).toBe(true);
+    b.send({
+      kind: "live-bootstrap",
+      project: "/fw/a",
+      hz: 100,
+      state: {
+        ...SIDEBAR_PANEL_DEFAULT_STATE,
+        selectedDir: "/fw/a",
+        buildStatus: "failed",
+        diagnostics: [{ file: "src/main.c", line: 10, col: 3, kind: "error", message: "missing ';'", raw: "src/main.c:10:3: error: missing ';'" }],
+      },
+    });
+    expect(bce?.hidden).toBe(false);
+    b.posted.length = 0;
+    bce?.dispatchEvent({ type: "click", target: bce });
+    expect(bce?.textContent).toBe("コピー完了 ✓");
+    expect(b.posted.at(-1)?.kind).toBe("copy-error-log");
+    expect(b.posted.at(-1)?.scope).toBe("build");
+    expect(String(b.posted.at(-1)?.text)).toContain("src/main.c:10:3: missing ';'");
+    expect(String(b.posted.at(-1)?.text)).toContain("USBError: timeout");
+
+    // 2. Flash error copy
+    const fce = b.$('[data-testid="flash-copy-error"]');
+    expect(fce?.hidden).toBe(true);
+    b.send({ kind: "flash-progress", phase: "書き込み失敗: ST-LINK busy", percent: null });
+    expect(fce?.hidden).toBe(false);
+    b.posted.length = 0;
+    fce?.dispatchEvent({ type: "click", target: fce });
+    expect(fce?.textContent).toBe("コピー完了 ✓");
+    expect(b.posted.at(-1)?.scope).toBe("flash");
+    expect(String(b.posted.at(-1)?.text)).toContain("書き込み失敗: ST-LINK busy");
+
+    // 3. Live error copy
+    const lce = b.$('[data-testid="live-copy-error"]');
+    expect(lce?.hidden).toBe(true);
+    b.send({ kind: "live-status", state: "error", text: "プローブ競合", detail: "ST-LINK を解放してください" });
+    expect(lce?.hidden).toBe(false);
+    b.posted.length = 0;
+    lce?.dispatchEvent({ type: "click", target: lce });
+    expect(lce?.textContent).toBe("コピー完了 ✓");
+    expect(b.posted.at(-1)?.scope).toBe("live");
+    expect(String(b.posted.at(-1)?.text)).toContain("プローブ競合");
+    expect(String(b.posted.at(-1)?.text)).toContain("ST-LINK を解放してください");
+
+    // 4. Log error-only copy filters out non-error lines
+    const logErrBtn = b.$('[data-testid="log-copy-errors"]');
+    expect(logErrBtn?.disabled).toBe(false);
+    b.posted.length = 0;
+    logErrBtn?.dispatchEvent({ type: "click", target: logErrBtn });
+    expect(logErrBtn?.textContent).toBe("コピー完了 ✓");
+    expect(b.posted.at(-1)?.scope).toBe("log");
+    const copiedLogErrs = String(b.posted.at(-1)?.text);
+    expect(copiedLogErrs).toContain("src/main.c:10: error: missing ';'");
+    expect(copiedLogErrs).toContain("USBError: timeout");
+    expect(copiedLogErrs).not.toContain("[info] build started");
+    expect(copiedLogErrs).not.toContain("[ok] done");
+
+    // parseSidebarMessage accepts copy-error-log
+    expect(parseSidebarMessage({ kind: "copy-error-log", scope: "build", text: "err" }))
+      .toEqual({ kind: "copy-error-log", dir: "", name: "build", value: "err" });
+  });
+});

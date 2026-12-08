@@ -11,6 +11,8 @@
   "cmd.selectProject.title": "STM32: 対象プロジェクトを選択",
   "cmd.diagnose.title": "STM32: 診断 (CubeIDE / CLI / 設定)",
   "cmd.build.title": "STM32: ビルド (Ninja + ccache)",
+  "cmd.openWorkbench.title": "STM32: STM32 Studio を開く（フル画面ワークベンチ）",
+  "cmd.copyErrorLog.title": "STM32: エラーログをクリップボードへコピー",
   "cmd.openBuildDiag.title": "STM32: ビルドエラーの位置を開く",
   "cfg.flashTool.desc": "書き込みツール。pyocd (推奨) は live 監視と同じライブラリで追加インストール不要。cubeprogr は STM32CubeProgrammer_CLI を使用。",
   "cfg.cliPath.desc": "STM32CubeProgrammer CLI (STM32_Programmer_CLI) のパス。flashTool=cubeprogr のときのみ使用。",

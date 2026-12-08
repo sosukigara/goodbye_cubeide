@@ -111,6 +111,7 @@ function heroHeader(s: SidebarState): string {
     + `<button class="qa-btn primary" data-testid="qa-build-flash" title="ビルドして書き込み">ビルド&amp;書込</button>`
     + `<button class="qa-btn" data-testid="qa-live-toggle" title="監視を開始または停止">${ls === "running" || ls === "paused" ? "監視停止" : "監視開始"}</button>`
     + `</div>`
+    + `<a class="btn studio-open full" data-testid="workbench-open" role="button" href="command:stm32ext.openWorkbench">STM32 Studio を開く（フル画面）</a>`
     + `</header>`;
 }
 
@@ -130,7 +131,9 @@ function buildSection(s: SidebarState): string {
     : s.buildStatus === "running" ? "run" : "idle";
   const label = s.buildStatus === "ok" ? "成功" : s.buildStatus === "failed" ? "失敗"
     : s.buildStatus === "running" ? "ビルド中" : "待機";
-  const diag = s.diagnostics.filter((d) => d.kind === "error").slice(0, 50).map((d) => {
+  const errDiags = s.diagnostics.filter((d) => d.kind === "error");
+  const hasBuildErr = s.buildStatus === "failed" || errDiags.length > 0;
+  const diag = errDiags.slice(0, 50).map((d) => {
     const payload = encodeURIComponent(JSON.stringify([{ file: d.file, line: d.line, col: d.col }]));
     const tip = d.message ? `${d.file}:${d.line}:${d.col} — ${d.message}` : `${d.file}:${d.line}:${d.col}`;
     return `<a class="diag" href="command:stm32ext.openBuildDiag?${payload}" title="${esc(tip)}">`
@@ -139,6 +142,7 @@ function buildSection(s: SidebarState): string {
   return `<div class="ctrls">`
     + `<button data-testid="build-run" title="Ninja でビルド">ビルド</button>`
     + `<button data-testid="build-flash" class="primary" title="ビルドして書き込み">ビルドして書込</button>`
+    + `<button data-testid="build-copy-error" class="copy-err" title="ビルドのエラーログをコピー"${hasBuildErr ? "" : " hidden"}>エラーログをコピー</button>`
     + `</div>`
     + `<p class="status"><span class="pill ${pill}" data-testid="build-pill">${label}</span>`
     + `<span class="pct" data-testid="build-pct">${s.buildPercent}%</span>`
@@ -150,9 +154,14 @@ function buildSection(s: SidebarState): string {
 
 function flashSection(s: SidebarState): string {
   const dupResult = s.flashResult !== "" && s.flashResult === s.flashProgress ? "" : s.flashResult;
+  const hasFlashErr = s.flashProgress.startsWith("書き込み失敗")
+    || s.flashProgress === "failed"
+    || s.flashProgress === "error"
+    || dupResult !== "";
   return `<div class="ctrls">`
     + `<button data-testid="flash-start" class="primary" title="ELF を書き込み">書込</button>`
     + `<button data-testid="flash-retry" title="ビルドからやり直す" hidden>再試行</button>`
+    + `<button data-testid="flash-copy-error" class="copy-err" title="書き込みエラーログをコピー"${hasFlashErr ? "" : " hidden"}>エラーログをコピー</button>`
     + `</div>`
     + `<progress max="100" value="0" data-testid="flash-bar" hidden></progress>`
     + `<div class="io">`
@@ -191,7 +200,8 @@ function liveSection(s: SidebarState): string {
     // (text + optional detail). The pill is for the state word only, so a
     // reason can never be overwritten by it.
     + `<p class="msg" data-testid="live-status-text" role="status" aria-live="polite"></p>`
-    + `<p class="detail" data-testid="live-detail"></p>`;
+    + `<p class="detail" data-testid="live-detail"></p>`
+    + `<button data-testid="live-copy-error" class="copy-err" title="Live エラーログをコピー"${ls === "error" ? "" : " hidden"}>エラーログをコピー</button>`;
 }
 
 function graphSection(s: SidebarState): string {
@@ -225,6 +235,7 @@ function logSection(s: SidebarState): string {
   return `<div class="ctrls">`
     + `<input data-testid="log-filter" type="text" placeholder="ログを絞り込み" value="">`
     + `<button data-testid="log-copy" title="表示中のログをクリップボードへコピー"${hasLog ? "" : " disabled"}>コピー</button>`
+    + `<button data-testid="log-copy-errors" class="copy-err" title="エラー行だけを抽出してコピー"${hasLog ? "" : " disabled"}>エラーのみコピー</button>`
     + `<button data-testid="log-clear" title="ログを消去">消去</button>`
     + `<label class="chk"><input data-testid="log-autoscroll" type="checkbox" checked>自動スクロール</label>`
     + `</div>`
@@ -295,6 +306,10 @@ export const SIDEBAR_CSS = `<style>`
   + `.hero-mcu{flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--vscode-editor-font-family,monospace);font-size:.82em;padding:1px 7px;border-radius:999px;background:var(--vscode-badge-background,rgba(127,127,127,.2));color:var(--vscode-badge-foreground,var(--vscode-foreground,#ccc));border:1px solid var(--vscode-contrastBorder,transparent)}`
   + `.qa-bar{display:grid;grid-template-columns:1fr 1.25fr 1fr;gap:6px}`
   + `.qa-btn{margin:0;padding:6px 6px;min-height:30px;font-size:.88em;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}`
+  + `a.btn.studio-open{margin:7px 0 0;padding:7px 10px;border-radius:8px;font-weight:700;font-size:.9em;letter-spacing:.02em;background:linear-gradient(135deg,rgba(45,212,191,.18),rgba(55,148,255,.22));color:var(--vscode-foreground,#fff);border:1px solid var(--vscode-contrastBorder,var(--vscode-textLink-foreground,#3794ff))}`
+  + `a.btn.studio-open:hover{background:linear-gradient(135deg,rgba(45,212,191,.28),rgba(55,148,255,.32))}`
+  + `button.copy-err{background:rgba(241,76,76,.14);color:var(--vscode-testing-iconFailed,#f14c4c);border:1px solid var(--vscode-contrastBorder,rgba(241,76,76,.35));font-size:.88em;font-weight:600}`
+  + `button.copy-err:hover:not(:disabled){background:rgba(241,76,76,.24)}`
   // Segmented Tab Launcher
   + `.launch{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 0 10px}`
   + `.launch a.btn{display:flex;align-items:center;justify-content:center;gap:5px;margin:0;text-align:center;padding:7px 6px;border-radius:8px;border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border,rgba(127,127,127,.28)));background:var(--vscode-editorWidget-background,rgba(127,127,127,.08));color:var(--vscode-foreground,#ccc);font-weight:600;font-size:.9em;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s ease,border-color .12s ease}`
@@ -481,6 +496,29 @@ export const SIDEBAR_SCRIPT: string = [
   "let logBuf = [];",
   "let logFilter = '';",
   "let logPinned = true;",
+  "let buildDiagErrors = [];",
+  "const ERR_LINE_RE = /(?:error|fail|fatal|exception|traceback|undefined reference|失敗|エラー|\\bERR\\b)/i;",
+  "const extractErrorLines = (lines) => {",
+  "  const out = [];",
+  "  for (let i = 0; i < lines.length; i += 1) { if (ERR_LINE_RE.test(lines[i])) out.push(lines[i]); }",
+  "  return out;",
+  "};",
+  "const flashCopyDone = (btnId, restoreLabel) => {",
+  "  const b = el(btnId);",
+  "  if (!b) return;",
+  "  b.textContent = 'コピー完了 ✓';",
+  "  if (typeof setTimeout === 'function') setTimeout(() => { if (b.textContent === 'コピー完了 ✓') b.textContent = restoreLabel; }, 1500);",
+  "};",
+  "const copyTextWithFallback = (btnId, restoreLabel, text, scope) => {",
+  "  const payload = String(text || '').trim();",
+  "  if (payload === '') return;",
+  "  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {",
+  "    navigator.clipboard.writeText(payload).then(() => { flashCopyDone(btnId, restoreLabel); }).catch(() => { post('copy-error-log', { scope: scope, text: payload }); flashCopyDone(btnId, restoreLabel); });",
+  "  } else {",
+  "    post('copy-error-log', { scope: scope, text: payload });",
+  "    flashCopyDone(btnId, restoreLabel);",
+  "  }",
+  "};",
   "",
   "const savedState = (vscode && typeof vscode.getState === 'function' ? vscode.getState() : null) || {};",
   "const collapsedSec = Object.assign({}, savedState.collapsed || {});",
@@ -848,10 +886,10 @@ export const SIDEBAR_SCRIPT: string = [
   "// --------------------------------------------------------------------- log",
   "const logNode = el('log-tail');",
   "const syncLogCopyBtn = () => {",
-  "  const b = el('log-copy');",
-  "  if (!b) return;",
   "  const txt = logNode ? (logNode.textContent || '') : '';",
-  "  b.disabled = txt.trim() === '';",
+  "  const empty = txt.trim() === '';",
+  "  const b = el('log-copy'); if (b) b.disabled = empty;",
+  "  const be = el('log-copy-errors'); if (be) be.disabled = empty;",
   "};",
   "const renderLog = () => {",
   "  if (!logNode) return;",
@@ -915,6 +953,11 @@ export const SIDEBAR_SCRIPT: string = [
   "  gate('live-reconnect', !on, '監視中です', 'live-why');",
   "  gate('live-add-watch', true, '', 'live-why');",
   "  gate('live-export-csv', on, '監視していません', 'live-why');",
+  "  const lce = el('live-copy-error');",
+  "  if (lce) {",
+  "    const detailTxt = el('live-detail') ? (el('live-detail').textContent || '').trim() : '';",
+  "    lce.hidden = !(s === 'error' || detailTxt !== '');",
+  "  }",
   "  flushWhy();",
   "  syncHero();",
   "};",
@@ -928,6 +971,8 @@ export const SIDEBAR_SCRIPT: string = [
   "  }",
   "  gate('build-run', !running && st.project !== '', st.project === '' ? 'プロジェクト未選択' : 'ビルド中です', 'build-why');",
   "  gate('build-flash', !running && st.project !== '', st.project === '' ? 'プロジェクト未選択' : 'ビルド中です', 'build-why');",
+  "  const bce = el('build-copy-error');",
+  "  if (bce) bce.hidden = !(st.build === 'failed' || buildDiagErrors.length > 0);",
   "  flushWhy();",
   "  syncHero();",
   "};",
@@ -937,6 +982,11 @@ export const SIDEBAR_SCRIPT: string = [
   "  const busy = st.flashBusy === null ? st.flash.startsWith('書き込み中') : st.flashBusy;",
   "  const retry = el('flash-retry');",
   "  if (retry) retry.hidden = !failed;",
+  "  const fce = el('flash-copy-error');",
+  "  if (fce) {",
+  "    const fresTxt = el('flash-result') ? (el('flash-result').textContent || '').trim() : '';",
+  "    fce.hidden = !(failed || fresTxt !== '');",
+  "  }",
   "  gate('flash-start', !busy && st.elf !== '', st.elf === '' ? 'ELF がありません (先にビルド)' : '書き込み中です', 'flash-why');",
   "  gate('flash-retry', failed, '失敗した書き込みがありません', 'flash-why');",
   "  flushWhy();",
@@ -979,15 +1029,17 @@ export const SIDEBAR_SCRIPT: string = [
   "",
   "const renderDiags = (list) => {",
   "  const box = el('build-diags');",
+  "  buildDiagErrors = [];",
   "  if (!box) return;",
   "  while (box.firstChild) box.removeChild(box.firstChild);",
   "  for (let i = 0; i < list.length && i < 50; i += 1) {",
   "    const d = list[i];",
   "    if (d.kind !== 'error') continue;",
+  "    const loc = d.file + ':' + d.line + ':' + d.col;",
+  "    buildDiagErrors.push(d.message ? (loc + ': ' + d.message) : loc);",
   "    const a = document.createElement('a');",
   "    a.className = 'diag';",
   "    a.href = 'command:stm32ext.openBuildDiag?' + encodeURIComponent(JSON.stringify([{ file: d.file, line: d.line, col: d.col }]));",
-  "    const loc = d.file + ':' + d.line + ':' + d.col;",
   "    a.textContent = loc;",
   "    a.title = d.message ? (loc + ' — ' + d.message) : loc;",
   "    box.appendChild(a);",
@@ -1086,7 +1138,41 @@ export const SIDEBAR_SCRIPT: string = [
   "onClick('live-add-watch', () => post('live-add-watch'));",
   "onClick('live-pause-toggle', () => post(st.live === 'paused' ? 'live-resume' : 'live-pause'));",
   "onClick('log-clear', () => { logBuf = []; renderLog(); post('log-clear'); });",
-  "onClick('log-copy', () => { const t = logNode ? (logNode.textContent || '') : ''; if (t && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(() => { const b = el('log-copy'); if (b) { b.textContent = 'コピー済 ✓'; if (typeof setTimeout === 'function') setTimeout(() => { b.textContent = 'コピー'; }, 1200); } }).catch(() => {}); } });",
+  "onClick('log-copy', () => {",
+  "  const t = logNode ? (logNode.textContent || '') : '';",
+  "  copyTextWithFallback('log-copy', 'コピー', t, 'log');",
+  "});",
+  "onClick('log-copy-errors', () => {",
+  "  const errs = extractErrorLines(logBuf);",
+  "  const t = errs.length > 0 ? errs.join('\\n') : (logNode ? (logNode.textContent || '') : '');",
+  "  copyTextWithFallback('log-copy-errors', 'エラーのみコピー', t, 'log');",
+  "});",
+  "onClick('build-copy-error', () => {",
+  "  const parts = ['[STM32 Build Error] status=' + st.build + (st.buildPhase ? ' (' + st.buildPhase + ')' : '')];",
+  "  if (buildDiagErrors.length > 0) parts.push('--- Diagnostics ---', buildDiagErrors.join('\\n'));",
+  "  const errs = extractErrorLines(logBuf).slice(-40);",
+  "  if (errs.length > 0) parts.push('--- Log ---', errs.join('\\n'));",
+  "  copyTextWithFallback('build-copy-error', 'エラーログをコピー', parts.join('\\n'), 'build');",
+  "});",
+  "onClick('flash-copy-error', () => {",
+  "  const parts = ['[STM32 Flash Error]'];",
+  "  if (st.flash) parts.push(st.flash);",
+  "  const fr = el('flash-result') ? (el('flash-result').textContent || '').trim() : '';",
+  "  if (fr && fr !== st.flash) parts.push(fr);",
+  "  const errs = extractErrorLines(logBuf).slice(-40);",
+  "  if (errs.length > 0) parts.push('--- Log ---', errs.join('\\n'));",
+  "  copyTextWithFallback('flash-copy-error', 'エラーログをコピー', parts.join('\\n'), 'flash');",
+  "});",
+  "onClick('live-copy-error', () => {",
+  "  const parts = ['[STM32 Live Error] state=' + st.live];",
+  "  const ls = el('live-status-text') ? (el('live-status-text').textContent || '').trim() : '';",
+  "  const ld = el('live-detail') ? (el('live-detail').textContent || '').trim() : '';",
+  "  if (ls) parts.push(ls);",
+  "  if (ld) parts.push(ld);",
+  "  const errs = extractErrorLines(logBuf).slice(-40);",
+  "  if (errs.length > 0) parts.push('--- Log ---', errs.join('\\n'));",
+  "  copyTextWithFallback('live-copy-error', 'エラーログをコピー', parts.join('\\n'), 'live');",
+  "});",
   "// Collapsible sections with keyboard access and state persistence.",
   "qa('section[data-section]').forEach((sec) => {",
   "  const sid = sec.dataset ? sec.dataset.section : '';",
@@ -1218,7 +1304,7 @@ export type SidebarMessageKind =
   | "flash" | "flash-retry"
   | "live-start" | "live-stop" | "live-pause" | "live-resume" | "live-reconnect"
   | "live-export-csv" | "live-add-watch"
-  | "log-clear" | "log-filter"
+  | "log-clear" | "log-filter" | "copy-error-log"
   | "var-pick"
   // `graph-add` has no sender: the 追加 button asks the host picker (var-pick)
   // and the host comes back through addSeries. The graph panel's own
@@ -1263,6 +1349,9 @@ export function parseSidebarMessage(raw: unknown): SidebarMessage | null {
   }
   if (kind === "log-filter" && typeof r["text"] === "string") {
     return { kind, dir: "", name: r["text"], value: "" };
+  }
+  if (kind === "copy-error-log" && typeof r["scope"] === "string") {
+    return { kind, dir: "", name: r["scope"], value: typeof r["text"] === "string" ? r["text"] : "" };
   }
   return null;
 }

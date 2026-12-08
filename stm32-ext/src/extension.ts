@@ -6,6 +6,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import { DEFAULT_CLI, resolveCliPath, runFlash, type FlashSettings } from "./flash/backend";
 import { parseSidebarMessage, renderSidebar, SIDEBAR_VIEW_ID, type SidebarState } from "./panels/sidebar";
+import {
+  mountWorkbenchPanel,
+  pushWorkbenchMessage,
+  unmountWorkbenchPanel,
+  WORKBENCH_PANEL_TITLE,
+  WORKBENCH_PANEL_VIEW_TYPE,
+  type WorkbenchSeed,
+} from "./live/workbenchPanel";
 import { discoverProjects, getSelectedDir, setSelectedDir, type DiscoveredProject } from "./project/discover";
 import { eclipseWorkspaceRoot, parseCproject } from "./parser/index";
 import {
@@ -613,6 +621,7 @@ export class LivePanelProvider {
     for (const target of this.postTargets()) {
       void target.postMessage(msg);
     }
+    pushWorkbenchMessage(msg);
     // The editor-area variable tab is a decode-only type target for samples
     // (those arrive through the sample sink), but the watchlist IS its
     // membership and the write result IS its only per-row feedback: without
@@ -2127,6 +2136,7 @@ export class GraphPanelProvider {
         void target.postMessage({ kind: "graph-series", series });
       }
     }
+    pushWorkbenchMessage({ kind: "graph-series", series });
   }
   /**
    * The sidebar's own series list, kept apart from `postTarget` (the mounted
@@ -2622,11 +2632,27 @@ async function buildProjectFlowInner(
   } else {
     const cause = describeBuildFailure(result);
     channel.appendLine(`[build] cause: ${cause}`);
-    void vscode.window.showErrorMessage(
+    const errLines = result.diagnostics
+      .filter((d) => d.kind === "error")
+      .map((d) => `${d.file}:${d.line}:${d.col}: ${d.message}`);
+    const report = [
+      `=== STM32 Build Error ===`,
+      `Cause: ${cause}`,
+      ...(errLines.length > 0 ? ["", ...errLines] : []),
+      ...(tail.trim() !== "" ? ["", "--- Build Output Tail ---", tail.trim()] : []),
+    ].join("\n");
+    void Promise.resolve(vscode.window.showErrorMessage(
       errors > 0
         ? `STM32 build failed (${errors} error(s)): ${firstError(result.diagnostics)} — 詳細は ビルド / Problems。`
         : `STM32 build failed: ${cause}`,
-    );
+      "エラーログをコピー",
+    )).then((picked) => {
+      if (picked === "エラーログをコピー" && vscode.env?.clipboard?.writeText) {
+        void vscode.env.clipboard.writeText(report).then(() => {
+          void vscode.window.showInformationMessage("エラーログをクリップボードにコピーしました。");
+        });
+      }
+    });
     return undefined;
   }
 }
@@ -2798,8 +2824,71 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     if (this.view !== undefined) {
       void this.view.webview.postMessage(msg);
     }
+    pushWorkbenchMessage(msg);
+  }
+  currentSidebarState(): SidebarState {
+    return this.sidebarState();
+  }
+  buildErrorReport(scope?: string): string {
+    const b = this.deps.buildPanel.sidebarState;
+    const parts: string[] = [];
+    const wantBuild = scope === undefined || scope === "all" || scope === "build";
+    const wantFlash = scope === undefined || scope === "all" || scope === "flash";
+    const wantLog = scope === undefined || scope === "all" || scope === "live" || scope === "log";
+    if (wantBuild && (b.status === "failed" || b.diagnostics.some((d) => d.kind === "error") || (b.failureCause ?? "") !== "")) {
+      parts.push("=== Build Errors ===");
+      if (b.failureCause) parts.push(`Cause: ${b.failureCause}`);
+      for (const d of b.diagnostics.filter((x) => x.kind === "error")) {
+        parts.push(`${d.file}:${d.line}:${d.col}: ${d.message}`);
+      }
+      if (b.logTail && b.logTail.trim() !== "") {
+        parts.push("--- Build Output Tail ---", b.logTail.trim());
+      }
+    }
+    if (wantFlash && (this.flashProgress.includes("失敗") || this.flashResult.includes("失敗") || /error|fail/i.test(this.flashProgress + " " + this.flashResult))) {
+      parts.push("=== Flash Error ===");
+      if (this.flashProgress) parts.push(this.flashProgress);
+      if (this.flashResult && this.flashResult !== this.flashProgress) parts.push(this.flashResult);
+    }
+    if (wantLog && this.logTail.trim() !== "") {
+      const errLines = this.logTail
+        .split("\n")
+        .filter((l) => /error|fail|fatal|exception|traceback|undefined reference|失敗|エラー|\bERR\b/i.test(l));
+      if (errLines.length > 0) {
+        parts.push("=== Error Log ===", ...errLines.slice(-120));
+      } else if (parts.length === 0) {
+        parts.push("=== Recent Log ===", ...this.logTail.trim().split("\n").slice(-80));
+      }
+    }
+    return parts.join("\n").trim();
+  }
+  async copyErrorLog(scope?: string): Promise<void> {
+    const text = this.buildErrorReport(scope);
+    if (text === "") {
+      void vscode.window.showInformationMessage("コピー対象のエラーログがありません。");
+      return;
+    }
+    if (vscode.env?.clipboard?.writeText) {
+      await vscode.env.clipboard.writeText(text);
+      void vscode.window.showInformationMessage("エラーログをクリップボードにコピーしました。");
+    }
+  }
+  async handleWorkbenchAction(raw: unknown): Promise<void> {
+    if (typeof raw === "object" && raw !== null) {
+      const r = raw as Record<string, unknown>;
+      if (r["kind"] === "copy-error-log") {
+        await this.copyErrorLog(typeof r["scope"] === "string" ? r["scope"] : undefined);
+        return;
+      }
+    }
+    await this.onMessage(raw);
   }
   private async onMessage(raw: unknown): Promise<void> {
+    if (typeof raw === "object" && raw !== null && (raw as Record<string, unknown>)["kind"] === "copy-error-log") {
+      const sc = (raw as Record<string, unknown>)["scope"];
+      await this.copyErrorLog(typeof sc === "string" ? sc : undefined);
+      return;
+    }
     const msg = parseSidebarMessage(raw);
     if (msg === null) {
       return;
@@ -3276,8 +3365,13 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
   );
-  // Always-accessible status bar controls for one-click Build, Build & Flash, and Live Variables.
+  // Always-accessible status bar controls for one-click Studio Workbench, Build, Build & Flash, and Live Variables.
   if (typeof vscode.window.createStatusBarItem === "function") {
+    const sbStudio = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 103);
+    sbStudio.text = "$(circuit-board) STM32 Studio";
+    sbStudio.tooltip = "STM32: Open STM32 Studio Full-Width Workbench [Ctrl+Alt+S]";
+    sbStudio.command = "stm32ext.openWorkbench";
+    sbStudio.show();
     const sbBuild = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
     sbBuild.text = "$(tools) STM32 Build";
     sbBuild.tooltip = "STM32: Build (Ninja + ccache) [Ctrl+Alt+B]";
@@ -3293,7 +3387,7 @@ export function activate(context: vscode.ExtensionContext): void {
     sbLive.tooltip = "STM32: Open Live Variables [Ctrl+Alt+V]";
     sbLive.command = "stm32ext.showVariables";
     sbLive.show();
-    context.subscriptions.push(sbBuild, sbFlash, sbLive);
+    context.subscriptions.push(sbStudio, sbBuild, sbFlash, sbLive);
   }
   const openSidebar = (): Thenable<void> =>
     vscode.commands.executeCommand(`${SIDEBAR_VIEW_ID}.focus`);
@@ -3476,10 +3570,93 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     });
   };
+  let workbenchWebviewPanel: vscode.WebviewPanel | undefined;
+  const openWorkbenchPanel = (): void => {
+    if (workbenchWebviewPanel !== undefined) {
+      workbenchWebviewPanel.reveal(vscode.ViewColumn.Active, false);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      WORKBENCH_PANEL_VIEW_TYPE,
+      WORKBENCH_PANEL_TITLE,
+      { viewColumn: vscode.ViewColumn.Active, preserveFocus: false },
+      { enableScripts: true, enableCommandUris: false, retainContextWhenHidden: true },
+    );
+    workbenchWebviewPanel = panel;
+    const base = sidebar.currentSidebarState();
+    const bSnap = buildPanel.snapshot();
+    const seed: WorkbenchSeed = {
+      ...base,
+      ...(bSnap.failureCause === undefined ? {} : { failureCause: bSnap.failureCause }),
+    };
+    mountWorkbenchPanel(panel.webview, seed);
+    buildPanel.setPostTarget(panel.webview);
+    livePanel.replayTo(panel.webview);
+    const msgDisp = panel.webview.onDidReceiveMessage((raw: unknown) => {
+      if (typeof raw !== "object" || raw === null) return;
+      const r = raw as Record<string, unknown>;
+      const kind = typeof r["kind"] === "string" ? r["kind"] : "";
+      if (kind === "var-pick") {
+        void pickVariablesFlow(typeof r["query"] === "string" ? r["query"] : "");
+        return;
+      }
+      if (kind === "var-plot" && typeof r["name"] === "string") {
+        for (const leaf of livePanel.leavesUnder(r["name"])) {
+          graphPanel.addSeries(leaf);
+        }
+        return;
+      }
+      if (kind === "var-add" && typeof r["name"] === "string") {
+        watchBatcher.push(r["name"], true);
+        return;
+      }
+      if (kind === "var-remove" && typeof r["name"] === "string") {
+        watchBatcher.push(r["name"], false);
+        return;
+      }
+      if (kind === "var-write" && typeof r["name"] === "string" && typeof r["value"] === "string") {
+        void livePanel.handleLiveAction("write", r["name"], r["value"]);
+        return;
+      }
+      if (kind === "graph-add" && typeof r["name"] === "string") {
+        for (const leaf of livePanel.leavesUnder(r["name"])) {
+          graphPanel.addSeries(leaf);
+        }
+        return;
+      }
+      if (kind === "graph-download-csv") {
+        void vscode.commands.executeCommand("stm32ext.showGraph");
+        return;
+      }
+      if (kind === "diagnose") {
+        void vscode.commands.executeCommand("stm32ext.diagnose");
+        return;
+      }
+      if (kind === "open-diag" && typeof r["file"] === "string") {
+        void vscode.commands.executeCommand("stm32ext.openBuildDiag", {
+          file: r["file"],
+          line: typeof r["line"] === "number" ? r["line"] : 1,
+          col: typeof r["col"] === "number" ? r["col"] : 1,
+        });
+        return;
+      }
+      void sidebar.handleWorkbenchAction(raw);
+    });
+    const disposeDisp = panel.onDidDispose(() => {
+      msgDisp.dispose();
+      disposeDisp.dispose();
+      unmountWorkbenchPanel(panel.webview);
+      buildPanel.removePostTarget(panel.webview);
+      if (workbenchWebviewPanel === panel) {
+        workbenchWebviewPanel = undefined;
+      }
+    });
+  };
   context.subscriptions.push(new vscode.Disposable(() => {
     graphWebviewPanel?.dispose();
     variableWebviewPanel?.dispose();
     buildWebviewPanel?.dispose();
+    workbenchWebviewPanel?.dispose();
   }));
   if (typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
     context.subscriptions.push(
@@ -3522,6 +3699,12 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.showGraph", () => { openGraphPanel(); }),
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32ext.openWorkbench", () => { openWorkbenchPanel(); }),
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("stm32ext.copyErrorLog", () => { void sidebar.copyErrorLog(); }),
   );
   // Native Run & Debug UI via the bundled DAP adapter (Q7-A: launch.json
   // stays minimal; elf/target resolve from stm32ext.* + the last build).

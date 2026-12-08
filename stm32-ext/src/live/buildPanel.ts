@@ -66,7 +66,9 @@ const BUILD_CSS = `<style>`
   + `.filter-btn:hover:not(:disabled){opacity:1;background:rgba(127,127,127,.14);filter:none;border-color:transparent}`
   + `.filter-btn.active{opacity:1;font-weight:600;background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border-color:transparent}`
   + `.filter-btn.active:hover:not(:disabled){background:var(--vscode-button-hoverBackground,#1177bb)}`
-  + `.copy-btn{padding:5px 12px;font-size:.86em;border-radius:6px}`
+  + `.copy-btn{padding:5px 13px;font-size:.86em;font-weight:600;border-radius:6px;display:inline-flex;align-items:center;gap:6px}`
+  + `.copy-btn.has-err{background:rgba(241,76,76,.16);color:var(--vscode-testing-iconFailed,#f14c4c);border-color:rgba(241,76,76,.42)}`
+  + `.copy-btn.has-err:hover:not(:disabled){background:rgba(241,76,76,.24);border-color:rgba(241,76,76,.6);filter:none}`
   + `.copy-btn.copied{color:var(--vscode-testing-iconPassed,#4fc34f);border-color:rgba(79,195,79,.45);background:rgba(56,138,52,.16)}`
   + `.diags{margin:0;padding:8px 10px;list-style:none;background:var(--vscode-editorWidget-background,rgba(127,127,127,.05));border:1px solid var(--vscode-widget-border,rgba(127,127,127,.2));border-radius:10px}`
   + `.diags:empty{display:none}`
@@ -138,11 +140,21 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `  btn.setAttribute('aria-pressed', on ? 'true' : 'false');`
   + ` }`
   + `}`
+  + `function hasCopyableLog(state) {`
+  + ` const list = (state && Array.isArray(state.diagnostics)) ? state.diagnostics : [];`
+  + ` const fc = (state && typeof state.failureCause === 'string') ? state.failureCause.trim() : '';`
+  + ` return getFilteredDiags(list).length > 0 || fc !== '';`
+  + `}`
   + `function renderDiags(state) {`
   + ` const st = (state && state.status) || 'idle';`
   + ` const list = (state && Array.isArray(state.diagnostics)) ? state.diagnostics : [];`
   + ` const filtered = getFilteredDiags(list);`
-  + ` if (copyBtn) copyBtn.disabled = filtered.length === 0;`
+  + ` const fc = (state && typeof state.failureCause === 'string') ? state.failureCause.trim() : '';`
+  + ` const hasErr = fc !== '' || list.some((d) => d.kind !== 'warning');`
+  + ` if (copyBtn) {`
+  + `  copyBtn.disabled = !hasCopyableLog(state);`
+  + `  if (copyBtn.classList && typeof copyBtn.classList.toggle === 'function') copyBtn.classList.toggle('has-err', hasErr);`
+  + ` }`
   + ` if (!diags) return;`
   + ` diags.textContent = '';`
   + ` if (list.length === 0) {`
@@ -222,15 +234,21 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `function copyDiagnostics() {`
   + ` const list = (lastState && Array.isArray(lastState.diagnostics)) ? lastState.diagnostics : [];`
   + ` const filtered = getFilteredDiags(list);`
-  + ` if (filtered.length === 0) return;`
-  + ` const lines = filtered.map((d) => d.file + ':' + d.line + ':' + d.col + ' [' + (d.kind === 'warning' ? 'warning' : 'error') + '] ' + d.message);`
-  + ` const text = lines.join('\\n');`
+  + ` const fc = (lastState && typeof lastState.failureCause === 'string') ? lastState.failureCause.trim() : '';`
+  + ` if (filtered.length === 0 && fc === '') return;`
+  + ` const sections = [];`
+  + ` if (fc !== '') sections.push('=== Failure Cause ===\\n' + fc);`
+  + ` if (filtered.length > 0) {`
+  + `  const lines = filtered.map((d) => d.file + ':' + d.line + ':' + d.col + ' [' + (d.kind === 'warning' ? 'warning' : 'error') + '] ' + d.message);`
+  + `  sections.push('=== Diagnostics (' + filtered.length + ') ===\\n' + lines.join('\\n'));`
+  + ` }`
+  + ` const text = sections.join('\\n\\n');`
   + ` const done = () => {`
   + `  if (!copyBtn) return;`
-  + `  copyBtn.textContent = 'コピー済 ✓';`
+  + `  copyBtn.textContent = 'コピー完了 ✓';`
   + `  if (copyBtn.classList && typeof copyBtn.classList.add === 'function') copyBtn.classList.add('copied');`
-  + `  if (copyTimer) clearTimeout(copyTimer);`
-  + `  copyTimer = setTimeout(() => { copyBtn.textContent = '診断をコピー'; if (copyBtn.classList && typeof copyBtn.classList.remove === 'function') copyBtn.classList.remove('copied'); copyTimer = null; }, 1800);`
+  + `  if (copyTimer && typeof clearTimeout === 'function') clearTimeout(copyTimer);`
+  + `  if (typeof setTimeout === 'function') copyTimer = setTimeout(() => { copyBtn.textContent = 'エラーログをコピー'; if (copyBtn.classList && typeof copyBtn.classList.remove === 'function') copyBtn.classList.remove('copied'); copyTimer = null; }, 1800);`
   + ` };`
   + ` if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {`
   + `  navigator.clipboard.writeText(text).then(done, () => { fallbackCopy(text); done(); });`
@@ -303,7 +321,7 @@ export function buildPanelHtml(seed: BuildPanelSeed, nonce: string = makeNonce()
     + `<button type="button" class="filter-btn" data-testid="build-filter-error" data-filter="error" aria-pressed="false">エラーのみ</button>`
     + `<button type="button" class="filter-btn" data-testid="build-filter-warning" data-filter="warning" aria-pressed="false">警告のみ</button>`
     + `</div>`
-    + `<button type="button" class="copy-btn" data-testid="build-copy" title="表示中の診断をクリップボードにコピー" disabled>診断をコピー</button>`
+    + `<button type="button" class="copy-btn" data-testid="build-copy" title="失敗原因と表示中の診断をクリップボードにコピー" disabled>エラーログをコピー</button>`
     + `</div>`
     + `<ul class="diags" data-testid="build-diags"></ul>`
     + `<p class="cause" data-testid="build-cause" aria-live="polite"></p>`

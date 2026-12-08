@@ -6,6 +6,7 @@ import { Script } from "node:vm";
 import { graphPanelHtml } from "../src/live/graphPanel.js";
 import { variablePanelHtml } from "../src/live/variablePanel.js";
 import { buildPanelHtml } from "../src/live/buildPanel.js";
+import { workbenchPanelHtml } from "../src/live/workbenchPanel.js";
 import { renderSidebar, SIDEBAR_PANEL_DEFAULT_STATE } from "../src/panels/sidebar.js";
 
 function scriptsOf(html: string): string[] {
@@ -23,6 +24,7 @@ const PANELS: [string, () => string][] = [
   ["graph", () => graphPanelHtml(["sys.loop_hz"])],
   ["variable", () => variablePanelHtml([])],
   ["build", () => buildPanelHtml({ state: { status: "idle", buildPercent: 0, elfPath: "", diagnostics: [] } })],
+  ["workbench", () => workbenchPanelHtml(SIDEBAR_PANEL_DEFAULT_STATE)],
 ];
 
 describe("panel script syntax audit", () => {

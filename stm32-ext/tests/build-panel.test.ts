@@ -143,6 +143,7 @@ function bootBuild(seed: BuildPanelSeed, initialState?: unknown) {
     }
   }
   const posted: unknown[] = [];
+  const copied: string[] = [];
   let savedState: unknown = initialState ?? null;
   const winHandlers: Record<string, ((ev: unknown) => void)[]> = {};
   const document = {
@@ -164,7 +165,14 @@ function bootBuild(seed: BuildPanelSeed, initialState?: unknown) {
   new Script(scriptOf(html)).runInNewContext({
     document,
     window: windowStub,
-    navigator: {},
+    navigator: {
+      clipboard: {
+        writeText: (text: string) => {
+          copied.push(text);
+          return Promise.resolve();
+        },
+      },
+    },
     acquireVsCodeApi: () => ({
       postMessage: (msg: unknown) => posted.push(msg),
       getState: () => savedState,
@@ -175,6 +183,7 @@ function bootBuild(seed: BuildPanelSeed, initialState?: unknown) {
   return {
     html,
     posted,
+    copied,
     getState: () => savedState,
     el: (id: string): BuildStubEl => byId.get(id)!,
     post(data: unknown): void {
@@ -262,6 +271,30 @@ describe("build tab runtime behavior", () => {
 
     const b2 = bootBuild(SEED, { activeFilter: "warning" });
     expect(b2.el("build-filter-warning").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("enhanced error-log copy button copies failureCause + diagnostics and shows コピー完了 ✓", async () => {
+    const b = bootBuild(SEED);
+    const copyBtn = b.el("build-copy");
+    expect(copyBtn.disabled).toBe(false);
+    expect(copyBtn.className).toContain("has-err");
+
+    copyBtn.fire("click");
+    await Promise.resolve();
+    expect(b.copied.length).toBe(1);
+    expect(b.copied[0]).toContain("=== Failure Cause ===");
+    expect(b.copied[0]).toContain("link failed");
+    expect(b.copied[0]).toContain("/fw/Core/Src/main.c:12:3 [error] boom");
+    expect(copyBtn.textContent).toBe("コピー完了 ✓");
+
+    // Also stays enabled when only failureCause exists (0 compiler diagnostics)
+    const linkOnly = bootBuild({
+      state: { ...SEED.state, diagnostics: [], failureCause: "ld: region FLASH overflowed" },
+    });
+    expect(linkOnly.el("build-copy").disabled).toBe(false);
+    linkOnly.el("build-copy").fire("click");
+    await Promise.resolve();
+    expect(linkOnly.copied[0]).toContain("ld: region FLASH overflowed");
   });
 });
 

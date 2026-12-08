@@ -159,3 +159,30 @@ describe("sidebar security, hero, and visual assets", () => {
     expect(png.readUInt32BE(20)).toBe(128);
   });
 });
+
+describe("sidebar workbench launcher and error-copy controls", () => {
+  it("renders the prominent STM32 Studio full-screen workbench launcher in the hero header", () => {
+    const html = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE);
+    expect(html).toContain('data-testid="workbench-open"');
+    expect(html).toContain('href="command:stm32ext.openWorkbench"');
+    expect(html).toContain("STM32 Studio を開く（フル画面）");
+  });
+
+  it("renders error-copy buttons across build, flash, live, and log sections", () => {
+    const cleanHtml = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE);
+    expect(cleanHtml).toContain('data-testid="build-copy-error" class="copy-err" title="ビルドのエラーログをコピー" hidden');
+    expect(cleanHtml).toContain('data-testid="flash-copy-error" class="copy-err" title="書き込みエラーログをコピー" hidden');
+    expect(cleanHtml).toContain('data-testid="live-copy-error" class="copy-err" title="Live エラーログをコピー" hidden');
+    expect(cleanHtml).toContain('data-testid="log-copy-errors"');
+
+    const errHtml = renderSidebar({
+      ...SIDEBAR_PANEL_DEFAULT_STATE,
+      buildStatus: "failed",
+      flashProgress: "書き込み失敗: probe busy",
+      liveState: "error",
+    });
+    expect(errHtml).not.toContain('data-testid="build-copy-error" class="copy-err" title="ビルドのエラーログをコピー" hidden');
+    expect(errHtml).not.toContain('data-testid="flash-copy-error" class="copy-err" title="書き込みエラーログをコピー" hidden');
+    expect(errHtml).not.toContain('data-testid="live-copy-error" class="copy-err" title="Live エラーログをコピー" hidden');
+  });
+});
