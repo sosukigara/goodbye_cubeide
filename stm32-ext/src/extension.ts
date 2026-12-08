@@ -2225,6 +2225,49 @@ async function freeOwnPollForFlash(
   }
 }
 
+/** MCU declared by the .cproject in `projectRoot` ("" when absent/unreadable). */
+export function mcuOfProject(projectRoot: string): string {
+  try {
+    const xml = readFileSync(join(projectRoot, ".cproject"), "utf8");
+    return parseCproject(xml, { projectNameHint: basename(projectRoot) }).mcu;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * MCU for an ELF that was not resolved by a Live session.
+ *
+ * pyOCD needs a target id, and the live resolution is the only other source of
+ * one — but it is populated by a panel build. A firmware produced by invoking
+ * ninja directly (or a session restored without state) therefore left the
+ * target empty and refused the flash even though the project names its MCU.
+ * The owning .cproject always knows, so walk up from the ELF to find it,
+ * preferring the selected project.
+ */
+export function mcuOfElfProject(elfPath: string): string {
+  const candidates: string[] = [];
+  const selected = getSelectedDir();
+  if (selected !== undefined && selected !== "") {
+    candidates.push(selected);
+  }
+  for (let dir = dirname(elfPath); ; ) {
+    candidates.push(dir);
+    const parent = dirname(dir);
+    if (parent === dir || dir === ".") {
+      break;
+    }
+    dir = parent;
+  }
+  for (const dir of candidates) {
+    const mcu = mcuOfProject(dir);
+    if (mcu !== "") {
+      return mcu;
+    }
+  }
+  return "";
+}
+
 /**
  * Shared flash pipeline with re-entrancy guard, conflict check, live session
  * teardown, orphaned live_poll reclaim, and post-flash live restart.
@@ -2260,9 +2303,17 @@ async function flashElfWithReclaim(
       await freeOwnPollForFlash(channel, scriptsDir, spare);
     }
     const settings = flashSettingsFrom(checked.value);
+    // Live resolution first; fall back to the owning .cproject so a firmware
+    // built by invoking ninja directly is still flashable.
+    const liveMcu = live?.mcuTargetId ?? "";
+    const projectMcu = mcuOfElfProject(elfPath);
+    const mcuTarget = liveMcu !== "" ? liveMcu : targetOfMcu(projectMcu);
+    if (liveMcu === "" && mcuTarget !== "") {
+      channel.appendLine(`[flash] no live MCU resolution — using .cproject MCU "${projectMcu}"`);
+    }
     const flashed = await runFlashOnce(
       flashToolOf(checked.value),
-      live?.mcuTargetId ?? "",
+      mcuTarget,
       settings,
       elfPath,
       channel,
