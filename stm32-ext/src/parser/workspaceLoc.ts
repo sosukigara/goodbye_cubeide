@@ -80,8 +80,14 @@ export function eclipseWorkspaceRoot(startDir: string, dirExists: (path: string)
     }
     const parent = dirname(dir);
     if (parent === dir) {
-      return startDir;
+      break;
     }
     dir = parent;
   }
+  // No .metadata/ anywhere: an Eclipse workspace still CONTAINS its projects, so
+  // fall back to the parent instead of the project dir itself. Returning startDir
+  // made ${workspace_loc}/shared resolve to <project>/shared, which never exists,
+  // so every include from a shared header directory failed to compile.
+  const parent = dirname(startDir);
+  return parent === startDir ? startDir : parent;
 }

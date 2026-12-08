@@ -196,9 +196,11 @@ describe("eclipseWorkspaceRoot", () => {
     expect(eclipseWorkspaceRoot("/ws/unit_omni3", (p) => markers.has(p))).toBe("/ws");
   });
 
-  it("starts at the given directory and stops at the filesystem root", () => {
-    expect(eclipseWorkspaceRoot("/ws/unit_omni3", () => false)).toBe("/ws/unit_omni3");
+  it("falls back to the parent of the project when no marker exists", () => {
+    // An Eclipse workspace holds projects, so the project dir is never the root.
+    expect(eclipseWorkspaceRoot("/ws/unit_omni3", () => false)).toBe("/ws");
     expect(eclipseWorkspaceRoot("/", () => true)).toBe("/");
+    expect(eclipseWorkspaceRoot("/", () => false)).toBe("/");
   });
 });
 

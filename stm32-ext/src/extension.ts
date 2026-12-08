@@ -2557,7 +2557,7 @@ async function buildProjectFlowInner(
     projectRoot,
     outDirAbs,
     artifactName: artifactOf(cfg),
-    sources: discoverSources(projectRoot, cfg.sourceEntries).sources,
+    sources: discoverSources(projectRoot, cfg.sourceEntries, cfg.sourceExclusions).sources,
     useCcache: true,
     linkerAbs: linkerAbsOf(cfg, projectRoot),
     includesAbs: resolveIncludes(cfg.includes, debugBuildDirAbs),
