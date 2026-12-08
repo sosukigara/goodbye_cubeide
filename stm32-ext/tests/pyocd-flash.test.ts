@@ -200,16 +200,26 @@ describe("flash helpers", () => {
     expect(resolvePyocdPath("").found).toBe(true);
   });
   it("searches the setup venv, where autoSetup actually installs pyocd", () => {
+    // A name nothing else can satisfy. The lookup searches PATH, then
+    // ~/.local/bin, then the venv, and stops at the first hit — so asserting on
+    // "pyocd" only proved anything on a machine without one in ~/.local/bin.
+    // On a machine that HAS pyocd there (the common `pip install --user pyocd`
+    // layout) the search stopped before the venv and this test failed while the
+    // behaviour it guards was intact. The name is irrelevant to the binding
+    // under test: resolvePyocdPath hands whatever it is given to resolveTool.
+    const venvOnlyTool = "stm32ext-venv-only-pyocd";
     const dir = mkdtempSync(join(tmpdir(), "stm32ext-venv-pyo-"));
     writeFileSync(join(dir, "pyvenv.cfg"), "");
     const bin = join(dir, "bin");
     mkdirSync(bin);
-    writeFileSync(join(bin, "pyocd"), "", { mode: 0o755 });
+    writeFileSync(join(bin, venvOnlyTool), "", { mode: 0o755 });
     setVenvDir(dir);
     try {
-      const resolved = resolvePyocdPath("");
-      expect(resolved.searched).toContain(join(bin, "pyocd"));
+      const resolved = resolvePyocdPath(venvOnlyTool);
+      expect(resolved.searched).toContain(join(bin, venvOnlyTool));
       expect(resolved.found).toBe(true);
+      // ...and the venv hit is the one returned, not something earlier.
+      expect(resolved.cli).toBe(join(bin, venvOnlyTool));
     } finally {
       setVenvDir(undefined);
     }
