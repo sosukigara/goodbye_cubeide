@@ -130,12 +130,40 @@ describe("the encoder refuses rather than guessing", () => {
     expect(decodeValue("0xff", mode1)).toBe("MODE_STOP");
   });
 
-  it("refuses a bitfield, because writing it would clobber its neighbours", () => {
-    const out = encodeWriteValue("1", bits1, 4);
-    expect(out.ok).toBe(false);
-    if (!out.ok) {
-      expect(out.reason).toContain("bitfield");
+  it("encodes unsigned and signed bitfields with bitOffset/bitSize", () => {
+    const out = encodeWriteValue("5", bits1, 4);
+    expect(out).toEqual({ ok: true, bits: "5", bitOffset: 0, bitSize: 3 });
+    expect(encodeWriteValue("8", bits1, 4).ok).toBe(false);
+    expect(encodeWriteValue("-1", bits1, 4).ok).toBe(false);
+
+    const signedBf: LeafMeta = {
+      size: 4, kind: "bitfield", signed: true, type: "int", bitSize: 4, bitOffset: 8,
+    };
+    expect(encodeWriteValue("-1", signedBf, 4)).toEqual({
+      ok: true, bits: "15", bitOffset: 8, bitSize: 4,
+    });
+    expect(encodeWriteValue("-9", signedBf, 4).ok).toBe(false);
+    expect(encodeWriteValue("8", signedBf, 4).ok).toBe(false);
+  });
+
+  it("preserves whitespace in strings and requires room for NUL terminator", () => {
+    const str8: LeafMeta = { size: 8, kind: "string", signed: false, type: "char[8]", length: 8 };
+    const spaced = encodeWriteValue(" A ", str8, 8);
+    expect(spaced.ok).toBe(true);
+    if (spaced.ok) {
+      // ' '=0x20, 'A'=0x41, ' '=0x20 -> LE integer 0x204120
+      expect(BigInt(spaced.bits)).toBe(0x204120n);
     }
+    // 4 bytes in char[4] leaves no room for NUL terminator -> refused.
+    expect(encodeWriteValue("ABCD", str4, 4).ok).toBe(false);
+  });
+
+  it("decodes float64 with 12 digits of precision and uses meta.size for scalar sign extension", () => {
+    // 3.14159265359 as IEEE-754 double = 0x400921fb54442d18
+    expect(decodeValue("0x400921fb54442d18", f64)).toBe("3.14159265359");
+    const i8: LeafMeta = { size: 1, kind: "scalar", signed: true, type: "int8_t" };
+    // Even if passed 4-byte hex, meta.size=1 sign-extends at 8 bits -> -1.
+    expect(decodeValue("0x000000ff", i8)).toBe("-1");
   });
 
   it("refuses non-numeric text when there is no type metadata", () => {

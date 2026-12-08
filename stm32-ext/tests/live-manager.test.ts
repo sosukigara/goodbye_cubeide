@@ -10,15 +10,18 @@ import {
   isPidAlive,
   isProbeBusyOutput,
   isUsablePid,
+  parseNewSampleLines,
   parseNmSymbol,
   parseNmSymbolSize,
   partitionOutOfWindowSymbols,
   readNewSamples,
   readSessionLock,
+  removeWatchedNames,
   resolveWatchlist,
   targetOfMcu,
   writeSessionLock,
 } from "../src/live/manager.js";
+import { WatchBatcher } from "../src/live/watchBatch.js";
 import type { ElfResolution } from "../src/live/elfResolver.js";
 
 const RES: ElfResolution = {
@@ -257,5 +260,68 @@ describe("normal-window resolution keeps the in-window/extras split", () => {
     expect(j.size).toBe(RES.size);
     expect(j.end).toBe(RES.end);
     expect(j.symbols.map((s) => s.name)).toEqual(["sys.loop_hz", "sys.uptime_ms"]);
+  });
+});
+
+describe("parseNewSampleLines header filtering and empty-value rejection", () => {
+  it("skips rotated CSV_HEADER rows and rejects empty values", () => {
+    const chunk = [
+      "timestamp,address,name,value",
+      "t1,0x200000bc,sys.loop_hz,0x0000000a",
+      "t2,0x200000bc,sys.loop_hz,",
+      "timestamp,address,name,value",
+      "t3,0x200000ec,sys.uptime_ms,0x00000001",
+      "",
+    ].join("\n");
+    const parsed = parseNewSampleLines(chunk);
+    expect(parsed.samples.map((s) => s.name)).toEqual(["sys.loop_hz", "sys.uptime_ms"]);
+    expect(parsed.dataLines).toBe(3);
+  });
+});
+
+describe("removeWatchedNames (struct-aware removal)", () => {
+  const STRUCT_RES: ElfResolution = {
+    ...RES,
+    symbols: [
+      { name: "motor[0].pwm", address: "0x200000bc", offset: 0, size: 4, type: "float", kind: "float", signed: true },
+      { name: "motor[0].enable", address: "0x200000c0", offset: 4, size: 1, type: "bool", kind: "bool", signed: false },
+      { name: "motor[1].pwm", address: "0x200000c4", offset: 8, size: 4, type: "float", kind: "float", signed: true },
+      { name: "sys.loop_hz", address: "0x200000ec", offset: 48, size: 4, type: "uint32_t", kind: "scalar", signed: false },
+    ],
+  };
+
+  it("removes all expanded leaves when removing a struct/array group", () => {
+    const current = ["motor[0].pwm", "motor[0].enable", "motor[1].pwm", "sys.loop_hz"];
+    expect(removeWatchedNames(current, STRUCT_RES, ["motor[0]"]))
+      .toEqual(["motor[1].pwm", "sys.loop_hz"]);
+    expect(removeWatchedNames(current, STRUCT_RES, ["motor"]))
+      .toEqual(["sys.loop_hz"]);
+  });
+
+  it("expands a stored struct group into remaining siblings when removing one child leaf", () => {
+    const current = ["motor[0]", "sys.loop_hz"];
+    expect(removeWatchedNames(current, STRUCT_RES, ["motor[0].enable"]))
+      .toEqual(["motor[0].pwm", "sys.loop_hz"]);
+  });
+});
+
+describe("WatchBatcher hierarchy awareness", () => {
+  it("parent struct add/remove supersedes earlier descendant intents in the same batch", () => {
+    const flushed: { add: readonly string[]; remove: readonly string[] }[] = [];
+    const batcher = new WatchBatcher({
+      delayMs: 10,
+      sink: (add, remove) => { flushed.push({ add, remove }); },
+    });
+    batcher.push("motor[0].pwm", true);
+    batcher.push("motor[0].enable", true);
+    batcher.push("motor[0]", false);
+    batcher.flush();
+    expect(flushed).toEqual([{ add: [], remove: ["motor[0]"] }]);
+
+    batcher.push("motor.pwm", false);
+    batcher.push("motor", true);
+    batcher.flush();
+    expect(flushed[1]).toEqual({ add: ["motor"], remove: [] });
+    batcher.dispose();
   });
 });

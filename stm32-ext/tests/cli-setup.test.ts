@@ -34,6 +34,14 @@ interface Harness {
   exists: (p: string) => boolean;
 }
 
+const PYOCD_SPEC = "pyocd>=0.36,<1.0";
+const PYELFTOOLS_SPEC = "pyelftools>=0.31,<1.0";
+
+function specToModule(spec: string): string {
+  const pkg = spec.split(/[<>=!~]/)[0] ?? spec;
+  return pkg === "pyelftools" ? "elftools" : pkg;
+}
+
 /** Stateful stub: the venv "appears" once created, imports work once installed. */
 function harness(init?: {
   importable?: string[] | undefined;
@@ -54,11 +62,11 @@ function harness(init?: {
   };
   h.run = async (bin: string, args: string[]): Promise<SpawnResult> => {
     h.calls.push([bin, ...args]);
-    if (args[0] === "-c" && args[1] !== undefined && args[1].startsWith("import ")) {
+    if (args[0] === "-c" && args[1]?.includes("import_module") && args[2] !== undefined) {
       if (h.probeThrows) {
         throw new Error("interrupted");
       }
-      const module = args[1].slice("import ".length);
+      const module = args[2];
       return h.importable.has(module)
         ? ok()
         : fail(`No module named '${module}'`);
@@ -75,8 +83,10 @@ function harness(init?: {
         return fail("error: No matching distribution", "garbage-that-is-not-json");
       }
       // A successful install makes the modules importable, like the field.
-      for (const pkg of args.slice(4)) {
-        h.importable.add(pkg === "pyelftools" ? "elftools" : pkg);
+      for (const arg of args.slice(3)) {
+        if (!arg.startsWith("-")) {
+          h.importable.add(specToModule(arg));
+        }
       }
       return ok();
     }
@@ -127,12 +137,12 @@ describe("runSetup: the four contract cases", () => {
     expect(r.created).toBe(false);
     expect(r.missing).toEqual([]);
     expect(r.installed).toEqual([]);
-    expect(r.skipped).toEqual(["pyocd", "pyelftools"]);
+    expect(r.skipped).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
     expect(installs(h)).toEqual([]);
-    // The only spawns are the two venv-only import probes.
+    // The only spawns are the two venv-only import probes (passing module via sys.argv[1]).
     expect(h.calls).toEqual([
-      [VENV_PY, "-c", "import pyocd"],
-      [VENV_PY, "-c", "import elftools"],
+      [VENV_PY, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", "pyocd"],
+      [VENV_PY, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", "elftools"],
     ]);
   });
 
@@ -141,12 +151,12 @@ describe("runSetup: the four contract cases", () => {
     const r = await runSetup(deps(h));
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual(["pyocd"]);
-    expect(r.installed).toEqual(["pyocd"]);
-    expect(r.skipped).toEqual(["pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC]);
+    expect(r.skipped).toEqual([PYELFTOOLS_SPEC]);
     const inv = installs(h);
     expect(inv).toHaveLength(1);
-    expect(inv[0]?.slice(-1)).toEqual(["pyocd"]);
-    expect(inv[0]).not.toContain("pyelftools");
+    expect(inv[0]?.slice(-1)).toEqual([PYOCD_SPEC]);
+    expect(inv[0]).not.toContain(PYELFTOOLS_SPEC);
   });
 
   it("both missing -> installs both", async () => {
@@ -154,7 +164,7 @@ describe("runSetup: the four contract cases", () => {
     const r = await runSetup(deps(h));
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual(["pyocd", "pyelftools"]);
-    expect(r.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
     expect(r.skipped).toEqual([]);
     expect(installs(h)).toHaveLength(1);
   });
@@ -176,7 +186,7 @@ describe("runSetup: unbuilt venv never consults the system interpreter", () => {
     const r = await runSetup(deps(h));
     expect(r.ok).toBe(true);
     expect(r.created).toBe(true);
-    expect(r.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
     // python3 runs ONLY for `python3 -m venv`; the import probes run against
     // the venv python (which fails closed when unbuilt -> missing).
     for (const c of h.calls) {
@@ -191,7 +201,7 @@ describe("runSetup: unbuilt venv never consults the system interpreter", () => {
     const h = harness({ built: false });
     const first = await runSetup(deps(h));
     expect(first.ok).toBe(true);
-    expect(first.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(first.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
     const installsAfterFirst = installs(h).length;
     const second = await runSetup(deps(h));
     expect(second.ok).toBe(true);
@@ -202,7 +212,7 @@ describe("runSetup: unbuilt venv never consults the system interpreter", () => {
 });
 
 describe("runSetup: win32 venv shape (no posix hardcoding)", () => {
-  it("probes and installs through Scripts\\python.exe, never bin/python", async () => {
+  it("probes and installs through Scripts\\python.exe using `python` on win32", async () => {
     const V32 = "C:\\v";
     const PY32 = "C:\\v\\Scripts\\python.exe";
     const h = harness({ built: false });
@@ -211,8 +221,8 @@ describe("runSetup: win32 venv shape (no posix hardcoding)", () => {
     h.exists = (p: string) => h.built && (p === "C:\\v\\pyvenv.cfg" || p === PY32);
     h.run = async (bin: string, args: string[]): Promise<SpawnResult> => {
       h.calls.push([bin, ...args]);
-      if (args[0] === "-c" && args[1] !== undefined && args[1].startsWith("import ")) {
-        const module = args[1].slice("import ".length);
+      if (args[0] === "-c" && args[1]?.includes("import_module") && args[2] !== undefined) {
+        const module = args[2];
         return h.importable.has(module)
           ? ok()
           : fail(`No module named '${module}'`);
@@ -222,8 +232,10 @@ describe("runSetup: win32 venv shape (no posix hardcoding)", () => {
         return ok();
       }
       if (bin === PY32 && args[0] === "-m" && args[1] === "pip") {
-        for (const pkg of args.slice(4)) {
-          h.importable.add(pkg === "pyelftools" ? "elftools" : pkg);
+        for (const arg of args.slice(3)) {
+          if (!arg.startsWith("-")) {
+            h.importable.add(specToModule(arg));
+          }
         }
         return ok();
       }
@@ -232,17 +244,17 @@ describe("runSetup: win32 venv shape (no posix hardcoding)", () => {
     const r = await runSetup({ venvDir: V32, run: h.run, platform: "win32", exists: h.exists });
     expect(r.ok).toBe(true);
     expect(r.python).toBe(PY32);
-    expect(r.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
     // Every venv-side spawn targets the Scripts interpreter; the posix shape
-    // never appears, and python3 runs only for `-m venv`.
+    // never appears, and `python` (not `python3`) runs for `-m venv`.
     for (const c of h.calls) {
-      if (c[0] === "python3") {
+      if (c[0] === "python") {
         expect(c.slice(1, 3)).toEqual(["-m", "venv"]);
       } else {
         expect(c[0]).toBe(PY32);
       }
     }
-    expect(h.calls.filter((c) => c[0] === "python3")).toHaveLength(1);
+    expect(h.calls.filter((c) => c[0] === "python")).toHaveLength(1);
     expect(h.calls.some((c) => (c[0] ?? "").includes("/bin/python"))).toBe(false);
   });
 });
@@ -253,7 +265,7 @@ describe("runSetup: malformed input and misleading output (assert on the parsed 
     const r = await runSetup(deps(h));
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual(["pyocd", "pyelftools"]);
-    expect(r.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
   });
 
   it("non-zero exit with empty stdout on a probe counts as missing", async () => {
@@ -267,7 +279,7 @@ describe("runSetup: malformed input and misleading output (assert on the parsed 
     };
     const r = await runSetup(deps(strict));
     expect(r.missing).toEqual(["pyocd", "pyelftools"]);
-    expect(r.installed).toEqual(["pyocd", "pyelftools"]);
+    expect(r.installed).toEqual([PYOCD_SPEC, PYELFTOOLS_SPEC]);
   });
 
   it("garbage on stdout with exit 0 counts as present (exit-code-driven)", async () => {

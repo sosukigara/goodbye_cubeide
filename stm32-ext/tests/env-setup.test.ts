@@ -11,6 +11,7 @@ import {
   planSetup,
   setVenvDir,
   sidecarPython,
+  systemPythonFor,
   venvBinDir,
   venvExtraDirs,
   venvPython,
@@ -27,8 +28,9 @@ describe("setup: which tools a wheel can honestly provide", () => {
     expect(AUTO_PACKAGES.map((c) => c.tool)).toEqual(["ninja", "pyocd", "pyelftools"]);
   });
 
-  it("maps only the missing tools to packages", () => {
-    expect(packagesFor(["ninja", "ccache"])).toEqual(["ninja"]);
+  it("maps only the missing tools to pinned package specs", () => {
+    expect(packagesFor(["ninja", "ccache"])).toEqual(["ninja>=1.11,<2.0"]);
+    expect(packagesFor(["pyocd", "pyelftools"])).toEqual(["pyocd>=0.36,<1.0", "pyelftools>=0.31,<1.0"]);
     expect(packagesFor([])).toEqual([]);
   });
 
@@ -45,7 +47,7 @@ describe("setup: which tools a wheel can honestly provide", () => {
 
   it("splits a mixed shortfall into installable and manual", () => {
     const plan = planSetup(["ninja", "arm-none-eabi-gcc"]);
-    expect(plan.packages).toEqual(["ninja"]);
+    expect(plan.packages).toEqual(["ninja>=1.11,<2.0"]);
     expect(plan.manual).toEqual(["arm-none-eabi-gcc"]);
   });
 
@@ -65,31 +67,37 @@ describe("setup: venv paths", () => {
     expect(venvPython("C:\\v", "win32")).toBe("C:\\v\\Scripts\\python.exe");
   });
 
-  it("treats a missing pyvenv.cfg as not built", () => {
-    // The marker, not the directory: a half-created venv left by an
-    // interrupted run must be rebuilt, not adopted.
-    expect(venvReady("/v", () => false)).toBe(false);
-    expect(venvReady("/v", (p) => p === "/v/pyvenv.cfg")).toBe(true);
+  it("treats a missing pyvenv.cfg or missing venv python as not built", () => {
+    // Both pyvenv.cfg and the interpreter must exist: a half-created venv left
+    // by ensurepip failure or a dangling symlink must be rebuilt, not adopted.
+    expect(venvReady("/v", () => false, "linux")).toBe(false);
+    expect(venvReady("/v", (p) => p === "/v/pyvenv.cfg", "linux")).toBe(false);
+    expect(venvReady("/v", (p) => p === "/v/bin/python", "linux")).toBe(false);
+    expect(venvReady("/v", (p) => p === "/v/pyvenv.cfg" || p === "/v/bin/python", "linux")).toBe(true);
   });
 
   it("resolves a tool inside the venv only once it is built", () => {
     expect(venvToolPath("/v", "ninja", "linux", () => false)).toBeUndefined();
-    const found = (p: string) => p === "/v/pyvenv.cfg" || p === "/v/bin/ninja";
+    const found = (p: string) =>
+      p === "/v/pyvenv.cfg" || p === "/v/bin/python" || p === "/v/bin/ninja";
     expect(venvToolPath("/v", "ninja", "linux", found)).toBe("/v/bin/ninja");
   });
 
   it("finds ninja.exe on win32 without doubling the extension", () => {
-    const found = (p: string) => p === "C:\\v\\pyvenv.cfg" || p === "C:\\v\\Scripts\\ninja.exe";
+    const found = (p: string) =>
+      p === "C:\\v\\pyvenv.cfg" || p === "C:\\v\\Scripts\\python.exe" || p === "C:\\v\\Scripts\\ninja.exe";
     expect(venvToolPath("C:\\v", "ninja", "win32", found)).toBe("C:\\v\\Scripts\\ninja.exe");
   });
 });
 
 describe("setup: the sidecar interpreter", () => {
-  it("falls back to the system python3 when no venv exists", () => {
-    // The pre-setup behaviour has to survive: a machine that declines or fails
-    // setup must still build and monitor, just without the wheels.
+  it("falls back to platform system python when no venv exists", () => {
+    expect(systemPythonFor("linux")).toBe("python3");
+    expect(systemPythonFor("win32")).toBe("python");
     expect(sidecarPython(undefined, "linux")).toBe("python3");
     expect(sidecarPython("/v", "linux", () => false)).toBe("python3");
+    expect(sidecarPython(undefined, "win32")).toBe("python");
+    expect(sidecarPython("C:\\v", "win32", () => false)).toBe("python");
   });
 
   it("prefers the venv python when it is built", () => {
@@ -166,10 +174,36 @@ describe("setup: running it", () => {
     expect(called).toBe(false);
   });
 
-  it("surfaces the line pip printed when it fails", async () => {
-    const run = async (): Promise<SpawnResult> => fail("  \nerror: No matching distribution\n");
-    const r = await installPackages("/v/bin/python", ["pyocd"], run);
+  it("surfaces ERROR: lines over trailing pip notices, passes --no-input, and handles timeouts", async () => {
+    const calls: string[][] = [];
+    const run = async (bin: string, args: string[]): Promise<SpawnResult> => {
+      calls.push([bin, ...args]);
+      return fail(
+        "ERROR: Could not find a version that satisfies the requirement pyocd\n"
+        + "[notice] A new release of pip is available: 24.0 -> 25.0\n",
+      );
+    };
+    const r = await installPackages("/v/bin/python", ["pyocd>=0.36,<1.0"], run);
     expect(r.ok).toBe(false);
-    expect(r.detail).toContain("No matching distribution");
+    expect(calls[0]).toContain("--no-input");
+    expect(r.detail).toContain("ERROR: Could not find a version");
+    expect(r.detail).not.toContain("[notice]");
+
+    const timedOut = await installPackages(
+      "/v/bin/python",
+      ["pyocd>=0.36,<1.0"],
+      async () => ({ exitCode: 1, stdout: "", stderr: "", timedOut: true }),
+      5000,
+    );
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.detail).toContain("timed out");
+  });
+
+  it("cleans up partial venv directory when ensureVenv fails", async () => {
+    const cleaned: string[] = [];
+    const run = async (): Promise<SpawnResult> => fail("ensurepip is not available");
+    const r = await ensureVenv("/v", "python3", run, "linux", 1000, () => false, (d) => cleaned.push(d));
+    expect(r.result.ok).toBe(false);
+    expect(cleaned).toEqual(["/v"]);
   });
 });

@@ -20,19 +20,22 @@ export function resolveDapLaunch(
   input: DapLaunchInput,
   persisted: PersistedLiveElf | undefined,
 ): ResolvedDapLaunch {
-  const elf = typeof input.elf === "string" && input.elf !== ""
-    ? input.elf
-    : persisted?.elfPath ?? "";
+  const explicitElf = typeof input.elf === "string" ? input.elf.trim() : "";
+  const elf = explicitElf !== ""
+    ? explicitElf
+    : (persisted?.elfPath ?? "").trim();
   if (elf === "") {
     return {
       ok: false,
       error: "ELF が未解決です — 先にビルドしてください (STM32: ビルド)",
     };
   }
-  const target = typeof input.target === "string" && input.target !== ""
-    ? input.target
-    : persisted?.mcu !== undefined && persisted.mcu !== ""
-      ? targetOfMcu(persisted.mcu)
+  const explicitTarget = typeof input.target === "string" ? input.target.trim() : "";
+  const persistedMcu = (persisted?.mcu ?? "").trim();
+  const target = explicitTarget !== ""
+    ? targetOfMcu(explicitTarget)
+    : persistedMcu !== ""
+      ? targetOfMcu(persistedMcu)
       : "";
   if (target === "") {
     return {

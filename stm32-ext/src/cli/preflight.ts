@@ -13,6 +13,8 @@
 
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { readSessionLock } from "../live/manager.js";
 import {
   CUBEIDE_RUNNING_MESSAGE,
@@ -22,7 +24,7 @@ import {
 } from "../probe/conflict.js";
 
 /** Cross-window live-session lock the CLI reads but never writes. */
-export const LIVE_LOCK_PATH = "/tmp/stm32ext-live.lock";
+export const LIVE_LOCK_PATH = join(tmpdir(), "stm32ext-live.lock");
 
 /** CLI exit code for a preflight refusal (usage/resolved/refused class). */
 export const PREFLIGHT_EXIT_CODE = 2;

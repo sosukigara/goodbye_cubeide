@@ -29,6 +29,7 @@ import {
   packagesFor,
   planSetup,
   sidecarPython,
+  systemPythonFor,
   venvPython,
   venvReady,
   type CommandRunner,
@@ -92,7 +93,11 @@ async function importProbe(
   module: string,
 ): Promise<boolean> {
   try {
-    const r = await run(python, ["-c", `import ${module}`], 30_000);
+    const r = await run(
+      python,
+      ["-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module],
+      30_000,
+    );
     return r.exitCode === 0 && r.timedOut !== true;
   } catch {
     return false;
@@ -115,7 +120,8 @@ export async function runSetup(deps?: SetupDeps | undefined): Promise<SetupResul
   const run = deps?.run ?? spawnCli;
   const platform = deps?.platform ?? process.platform;
   const exists = deps?.exists ?? existsSync;
-  const systemPython = deps?.systemPython ?? "python3";
+  const fallbackPython = systemPythonFor(platform);
+  const systemPython = deps?.systemPython ?? fallbackPython;
   const python = venvPython(venvDir, platform);
 
   const wasBuilt = venvReady(venvDir, exists, platform);
@@ -125,7 +131,7 @@ export async function runSetup(deps?: SetupDeps | undefined): Promise<SetupResul
   // an unbuilt venv simply means everything is missing.
   const probePython = sidecarPython(venvDir, platform, exists);
   const missing: string[] = [];
-  if (wasBuilt && probePython !== "python3") {
+  if (wasBuilt && probePython !== fallbackPython) {
     for (const t of SETUP_TOOLS) {
       if (!(await importProbe(run, probePython, t.module))) {
         missing.push(t.tool);

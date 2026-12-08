@@ -21,7 +21,9 @@ Exit codes (live_poll vocabulary; 4 is streaming-only, never emitted):
 5 USB (AttachError), 6 nothing watchable.
 """
 import json
+import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -74,6 +76,7 @@ def _elf_resolve(elf, mode):
     try:
         p = subprocess.run([sys.executable, script, elf, mode, "--json"],
                            capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
                            timeout=RESOLVE_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise ResolutionError(
@@ -106,13 +109,18 @@ def _merge_symbols(base, extra):
     return list(out.values())
 
 
+def _is_missing_debug_error(exc):
+    msg = str(exc).lower()
+    return "debug" in msg and ("not found" in msg or "absent" in msg)
+
+
 def load_res(elf, resolution_path):
     """Resolution object, same shape `stm32_dap.load_resolution` returns.
 
     A non-null `resolution` path skips elf_resolve and loads that JSON
-    file. Otherwise `elf_resolve.py` runs twice (`--all-members`,
-    `--catalog`) and the two symbol lists are unioned, so one loader
-    defines what every op can address.
+    file. Otherwise `elf_resolve.py` runs `--all-members` and `--catalog`
+    and unions the two symbol lists (falling back to `--catalog` alone when
+    the firmware has no `DebugGlobal` `debug` symbol).
     """
     if resolution_path:
         try:
@@ -123,8 +131,15 @@ def load_res(elf, resolution_path):
     if not elf:
         raise ResolutionError("no ELF: pass --elf or STM32_ELF "
                               "(or --resolution <path>)")
-    base = _elf_resolve(elf, "--all-members")
+    base = None
+    try:
+        base = _elf_resolve(elf, "--all-members")
+    except ResolutionError as e:
+        if not _is_missing_debug_error(e):
+            raise
     catalog = _elf_resolve(elf, "--catalog")
+    if base is None:
+        return catalog
     merged = dict(base)
     merged["symbols"] = _merge_symbols(base, catalog)
     return merged
@@ -152,14 +167,23 @@ def resolve_symbol(res, name):
     except ValueError:
         return None, (f"refused: unresolvable address for {name} "
                       f"(not in ELF resolution)")
-    return {
+    out = {
         "name": name,
         "address": f"0x{addr:08x}",
         "size": size,
         "type": str(meta.get("type", "") or ""),
         "kind": str(meta.get("kind", "scalar") or "scalar"),
         "signed": bool(meta.get("signed", False)),
-    }, ""
+    }
+    bit_size = meta.get("bit_size", meta.get("bitSize"))
+    if isinstance(bit_size, int) and not isinstance(bit_size, bool):
+        out["bit_size"] = bit_size
+    bit_offset = meta.get("bit_offset", meta.get("bitOffset"))
+    if isinstance(bit_offset, int) and not isinstance(bit_offset, bool):
+        out["bit_offset"] = bit_offset
+    if isinstance(meta.get("enumerators"), list):
+        out["enumerators"] = meta["enumerators"]
+    return out, ""
 
 
 def attach(target_name, mock):
@@ -267,6 +291,8 @@ def do_poll(req):
     if tgt is None:
         return payload, code
     samples = []
+    interval_s = interval_ms / 1000.0
+    next_tick = time.monotonic() + interval_s
     try:
         for tick in range(count):
             for sym in syms:
@@ -291,7 +317,10 @@ def do_poll(req):
                     "value": f"0x{int(raw):0{sym['size'] * 2}x}",
                 })
             if tick + 1 < count and interval_ms > 0:
-                time.sleep(interval_ms / 1000.0)
+                delay = next_tick - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                next_tick += interval_s
     finally:
         tgt.close()
     return {"ok": True, "op": op, "count": count, "intervalMs": interval_ms,
@@ -320,9 +349,14 @@ def do_set(req):
         return _fail(op, "preflight", str(e), EXIT_USAGE)
     value_text = req.get("value")
     if isinstance(value_text, bool) or \
-            not isinstance(value_text, (str, int)):
+            not isinstance(value_text, (str, int, float)):
         return _fail(op, "preflight",
-                     f"bad value: {value_text!r} (want text)", EXIT_USAGE)
+                     f"bad value: {value_text!r} (want text or number)",
+                     EXIT_USAGE)
+    if isinstance(value_text, float) and not math.isfinite(value_text):
+        return _fail(op, "preflight",
+                     f"bad value: {value_text!r} (finite number required)",
+                     EXIT_USAGE)
     name = req.get("name")
     meta = {}
     if isinstance(name, str) and name != "" \
@@ -334,6 +368,13 @@ def do_set(req):
         sym, problem = resolve_symbol(res, name)
         if sym is None:
             return _fail(op, "resolve", problem, EXIT_USAGE)
+        resolved_addr = int(sym["address"], 0)
+        if addr != resolved_addr or size != sym["size"]:
+            return _fail(
+                op, "resolve",
+                f"refused: caller address/size (0x{addr:08x}/{size}) does not "
+                f"match ELF symbol {name} ({sym['address']}/{sym['size']})",
+                EXIT_USAGE)
         for s in res.get("symbols", []):
             if isinstance(s, dict) and s.get("name") == name:
                 meta = s
@@ -443,7 +484,16 @@ def run(req):
                  EXIT_USAGE)
 
 
+def _install_sigterm_handler():
+    """Raise SystemExit on SIGTERM so `finally: tgt.close()` releases the probe."""
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(128 + signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def main(_argv=None):
+    _install_sigterm_handler()
     try:
         raw = sys.stdin.read()
     except Exception as e:  # noqa: BLE001 - unreadable stdin is usage, not 1

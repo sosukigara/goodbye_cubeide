@@ -300,7 +300,7 @@ describe("P0-3: the webview is written once and then only messaged", () => {
     expect(appendLog).not.toContain("webview.html");
     for (const hot of ["pushSamples(samples: readonly LiveSample[]): void",
       "private publishSeries(): void",
-      "setFlashPhase(phase: string, percent: number | null): void",
+      "setFlashPhase(phase: string, percent: number | null, busy?: boolean): void",
       "private pushState(): void"]) {
       const i = extensionSource.indexOf(hot);
       expect(i).toBeGreaterThan(-1);
@@ -450,7 +450,7 @@ describe("P0-4 / D12: the write path carries the leaf width", () => {
     // The value sent to the sidecar is the ENCODED bits, not the text the user
     // typed: the table decodes by type, and the sidecar's protocol is
     // integer-only.
-    expect(extensionSource).toMatch(/sendWrite\(sym\.address, sym\.size, bits\)/);
+    expect(extensionSource).toMatch(/sendWrite\(sym\.address, sym\.size, bits/);
     expect(extensionSource).toContain("encodeWriteValue(value");
   });
 

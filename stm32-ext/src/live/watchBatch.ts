@@ -13,6 +13,8 @@
 // delay only has to outlast the IPC gap between two webview messages, not a
 // user gesture.
 
+import { isUnder } from "./namePath.js";
+
 export interface WatchBatcherOptions {
   /** Window in ms within which changes collapse into one flush. */
   readonly delayMs?: number;
@@ -34,7 +36,7 @@ export class WatchBatcher {
     this.delayMs = Math.max(0, options.delayMs ?? DEFAULT_DELAY_MS);
   }
 
-  /** Record one name's final intent and (re)arm the flush. */
+  /** Record one name's final intent and (re)arm the flush. Hierarchy-aware via isUnder. */
   push(name: string, add: boolean): void {
     if (this.disposed) {
       return;
@@ -42,6 +44,13 @@ export class WatchBatcher {
     const n = name.trim();
     if (n === "") {
       return;
+    }
+    // A parent struct/array add or remove supersedes any earlier pending
+    // intents for its descendants within the same burst.
+    for (const key of [...this.pending.keys()]) {
+      if (key !== n && isUnder(key, n)) {
+        this.pending.delete(key);
+      }
     }
     this.pending.set(n, add);
     if (this.timer !== undefined) {

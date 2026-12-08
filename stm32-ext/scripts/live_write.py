@@ -39,12 +39,16 @@ RESULT_PREFIX = "WRITE-RESULT "
 # confined to DebugGlobal: the host sends the extent of the symbol it resolved
 # and the write has to fit inside THAT (see parse_request).
 _ALLOWED_WIDTHS = (1, 2, 4, 8)
+MAX_STRING_WIDTH = 64
 
 # The one AHB-AP transfer size a Cortex-M target implements (see the docstring).
 WORD_BYTES = 4
 
-# Cortex-M 32-bit physical address space upper bound (exclusive).
+# Cortex-M 32-bit physical address space upper bound (exclusive), plus default
+# writable RAM safety fence (rejects Flash/boot < 0x10000000 and SCS/NVIC >= 0xE0000000).
 _ADDR_SPACE_END = 1 << 32
+_MIN_WRITABLE_ADDR = 0x10000000
+_MAX_WRITABLE_ADDR = 0xE0000000
 
 
 class WriteRequestError(Exception):
@@ -62,7 +66,10 @@ def _parse_int(text, what):
         raise WriteRequestError(f"bad {what}: not a number")
     t = text.strip()
     try:
-        return int(t, 16) if t.lower().startswith("0x") else int(t, 0)
+        low = t.lower()
+        if low.startswith("0x") or low.startswith("+0x") or low.startswith("-0x"):
+            return int(t, 16)
+        return int(t, 10)
     except ValueError as e:
         raise WriteRequestError(f"bad {what}: {text!r}") from e
 
@@ -81,26 +88,35 @@ def word_span(address, size):
     return word_base, byte_offset, word_count
 
 
+def _validate_size(size, kind):
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise WriteRequestError(f"bad size: {size!r}")
+    if kind == "string":
+        if not (1 <= size <= MAX_STRING_WIDTH):
+            raise WriteRequestError(
+                f"bad string size: {size!r} (must be 1..{MAX_STRING_WIDTH} bytes)")
+        return
+    if size not in _ALLOWED_WIDTHS:
+        raise WriteRequestError(
+            f"bad size: {size!r} (a member must be "
+            f"{' or '.join(str(w) for w in _ALLOWED_WIDTHS)} bytes)")
+
+
+def _validate_bitfield(bit_offset, bit_size, size):
+    if bit_offset is None and bit_size is None:
+        return None, None
+    if (isinstance(bit_offset, bool) or not isinstance(bit_offset, int)
+            or isinstance(bit_size, bool) or not isinstance(bit_size, int)):
+        raise WriteRequestError(
+            f"bad bitfield spec: bitOffset={bit_offset!r}, bitSize={bit_size!r}")
+    if bit_offset < 0 or bit_size < 1 or bit_offset + bit_size > size * 8:
+        raise WriteRequestError(
+            f"bitfield [{bit_offset}+{bit_size}) does not fit in {size * 8} bits")
+    return bit_offset, bit_size
+
+
 def parse_request(raw, base, size_of_symbol):
-    """Validate one request object. Raises WriteRequestError on refusal.
-
-    `base`/`size_of_symbol` are the extent the host resolved for the target,
-    and the request has to fit inside them. Be clear about what this does and
-    does not buy: the values arrive in the same request, so this is a
-    consistency check, not an independent authority. What it does catch is a
-    request whose address and width contradict the symbol it claims — the
-    shape a host bug or a corrupted line takes. It cannot catch a host that
-    resolved the wrong symbol in the first place; that is the host's job, and
-    the modal confirmation in front of it is the user's.
-
-    There is no longer a check that the read-modify-write's 32-bit words stay
-    inside the fence, and that is deliberate. With a fence one symbol wide,
-    EVERY 1- or 2-byte member straddles it: a byte at base occupies the word
-    [base, base+4), so word_end > base+1 always, and the check would refuse
-    every narrow write. The neighbouring bytes in that word are not clobbered
-    because write_member preserves them with an explicit keep-mask, and
-    apply_write reads the member back to confirm the value landed.
-    """
+    """Validate one request object. Raises WriteRequestError on refusal."""
     if not isinstance(raw, dict):
         raise WriteRequestError("not an object")
     req_id = raw.get("id")
@@ -109,25 +125,37 @@ def parse_request(raw, base, size_of_symbol):
     if raw.get("op") != "write":
         raise WriteRequestError("unsupported op")
     address = _parse_int(raw.get("address"), "address")
+    kind = raw.get("kind")
+    if kind is not None and not isinstance(kind, str):
+        raise WriteRequestError(f"bad kind: {kind!r}")
     size = raw.get("size", 4)
-    if isinstance(size, bool) or not isinstance(size, int) or size not in _ALLOWED_WIDTHS:
-        raise WriteRequestError(
-            f"bad size: {size!r} (a member must be "
-            f"{' or '.join(str(w) for w in _ALLOWED_WIDTHS)} bytes)")
+    _validate_size(size, kind)
+    bit_offset, bit_size = _validate_bitfield(
+        raw.get("bitOffset"), raw.get("bitSize"), size)
     value = _parse_int(raw.get("value"), "value")
     if size_of_symbol <= 0:
         raise WriteRequestError(f"symbol extent {size_of_symbol} is not a size")
     if base < 0 or address < 0 or address + size > _ADDR_SPACE_END:
         raise WriteRequestError(
             f"address 0x{address:x}+{size} is outside the 32-bit address space")
+    if address < _MIN_WRITABLE_ADDR or address + size > _MAX_WRITABLE_ADDR:
+        raise WriteRequestError(
+            f"address 0x{address:x}+{size} is outside writable RAM fence "
+            f"[0x{_MIN_WRITABLE_ADDR:08x}, 0x{_MAX_WRITABLE_ADDR:08x})")
     if not (base <= address and address + size <= base + size_of_symbol):
         raise WriteRequestError(
             f"address 0x{address:x}+{size} does not fit the declared symbol "
             f"[0x{base:x}, 0x{base + size_of_symbol:x})")
-    bits = size * 8
+    bits = bit_size if bit_size is not None else size * 8
     if not 0 <= value < (1 << bits):
         raise WriteRequestError(f"value {value} does not fit in {bits} bits")
-    return {"id": req_id, "address": address, "size": size, "value": value}
+    parsed = {"id": req_id, "address": address, "size": size, "value": value}
+    if kind is not None:
+        parsed["kind"] = kind
+    if bit_offset is not None:
+        parsed["bitOffset"] = bit_offset
+        parsed["bitSize"] = bit_size
+    return parsed
 
 
 def _backend(probe):
@@ -135,103 +163,133 @@ def _backend(probe):
     return getattr(probe, "_target", probe)
 
 
-def read_member(be, address, size):
-    """The member's own bytes, little-endian, out of the words that contain it."""
+def read_member(be, address, size, bit_offset=None, bit_size=None):
+    """The member's own bytes (or bitfield), little-endian, out of covering words."""
     word_base, byte_offset, word_count = word_span(address, size)
     if byte_offset == 0 and size == WORD_BYTES:
-        return int(be.read32(word_base)) & 0xFFFFFFFF
-    raw = 0
-    for i in range(word_count):
-        raw |= (int(be.read32(word_base + WORD_BYTES * i)) & 0xFFFFFFFF) << (32 * i)
-    return (raw >> (8 * byte_offset)) & ((1 << (8 * size)) - 1)
+        val = int(be.read32(word_base)) & 0xFFFFFFFF
+    else:
+        raw = 0
+        for i in range(word_count):
+            raw |= (int(be.read32(word_base + WORD_BYTES * i)) & 0xFFFFFFFF) << (32 * i)
+        val = (raw >> (8 * byte_offset)) & ((1 << (8 * size)) - 1)
+    if bit_offset is not None and bit_size is not None:
+        return (val >> bit_offset) & ((1 << bit_size) - 1)
+    return val
 
 
-def write_member(be, address, size, value):
-    """Write the member's bytes, preserving neighbouring bytes on partial words.
+def write_member(be, address, size, value, bit_offset=None, bit_size=None):
+    """Write the member's bytes (or bitfield), preserving neighbouring bits on partial words.
 
-    Aligned 4-byte writes overwrite the entire word in a single bus write,
-    skipping the unnecessary read-modify-write read. Narrow (1/2-byte),
-    unaligned, and 8-byte writes read each covering word immediately before
-    writing it back so neighbouring bytes are preserved.
+    Full-word overwrites (keep == 0) skip the unnecessary read-modify-write read.
+    Partial words and bitfields read each covering word immediately before
+    writing it back so neighbouring bytes/bits are preserved.
     """
     word_base, byte_offset, word_count = word_span(address, size)
-    if byte_offset == 0 and size == WORD_BYTES:
+    if bit_offset is None and bit_size is None and byte_offset == 0 and size == WORD_BYTES:
         be.write32(word_base, value & 0xFFFFFFFF)
         return
-    width_mask = (1 << (8 * size)) - 1
+    if bit_offset is not None and bit_size is not None:
+        total_shift = 8 * byte_offset + bit_offset
+        width_mask = (1 << bit_size) - 1
+    else:
+        total_shift = 8 * byte_offset
+        width_mask = (1 << (8 * size)) - 1
     masked_value = value & width_mask
-    shifted = masked_value << (8 * byte_offset)
-    member_bits = width_mask << (8 * byte_offset)
+    shifted = masked_value << total_shift
+    member_bits = width_mask << total_shift
     for i in range(word_count):
         word_addr = word_base + WORD_BYTES * i
-        current = int(be.read32(word_addr)) & 0xFFFFFFFF
         keep = ~(member_bits >> (32 * i)) & 0xFFFFFFFF
-        be.write32(word_addr, (current & keep) | ((shifted >> (32 * i)) & 0xFFFFFFFF))
+        part = (shifted >> (32 * i)) & 0xFFFFFFFF
+        if keep == 0:
+            be.write32(word_addr, part)
+        else:
+            current = int(be.read32(word_addr)) & 0xFFFFFFFF
+            be.write32(word_addr, (current & keep) | part)
 
 
 def apply_write(probe, req):
-    """Perform the AHB-AP write and read it back. No halt.
-
-    The write transaction itself decides success: a completed AHB-AP write
-    landed. The readback is evidence, not a verdict — for a variable the
-    firmware recomputes (sys.loop_hz, a PID output, ...) the word can differ
-    microseconds later, which is normal and must not read as a failure.
-    """
+    """Perform the AHB-AP write and read it back. No halt."""
     addr, size, val = req["address"], req["size"], req["value"]
-    if isinstance(size, bool) or not isinstance(size, int) or size not in _ALLOWED_WIDTHS:
-        raise WriteRequestError(f"bad size: {size!r}")
-    if isinstance(addr, bool) or not isinstance(addr, int) or addr < 0 or addr + size > _ADDR_SPACE_END:
+    kind = req.get("kind")
+    _validate_size(size, kind)
+    bit_offset, bit_size = _validate_bitfield(
+        req.get("bitOffset"), req.get("bitSize"), size)
+    if (isinstance(addr, bool) or not isinstance(addr, int)
+            or addr < _MIN_WRITABLE_ADDR or addr + size > _MAX_WRITABLE_ADDR):
         raise WriteRequestError(f"bad address: {addr!r}")
-    bits = size * 8
+    bits = bit_size if bit_size is not None else size * 8
     if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val < (1 << bits)):
         raise WriteRequestError(f"value {val!r} does not fit in {bits} bits")
     be = _backend(probe)
-    write_member(be, addr, size, val)
-    got = read_member(be, addr, size)
+    write_member(be, addr, size, val, bit_offset=bit_offset, bit_size=bit_size)
+    got = read_member(be, addr, size, bit_offset=bit_offset, bit_size=bit_size)
+    hex_digits = size * 2 if bit_size is None else max(1, (bit_size + 3) // 4)
     result = {"id": req["id"], "ok": True, "address": f"0x{addr:08x}",
-              "value": f"0x{val:0{size * 2}x}", "readback": f"0x{got:0{size * 2}x}"}
+              "value": f"0x{val:0{hex_digits}x}", "readback": f"0x{got:0{hex_digits}x}"}
     if got != val:
         result["note"] = "readback differs (firmware is rewriting this word)"
     return result
 
 
-def start_stdin_reader(requests, stream=None):
-    """Background thread: JSON lines on stdin -> requests queue. Daemon."""
+def start_stdin_reader(requests, stream=None, on_eof=None):
+    """Background thread: JSON lines on stdin -> requests queue. Daemon.
+
+    Guards against UnicodeDecodeError/OSError, forwards malformed JSON as
+    parse-error entries so the host gets an immediate WRITE-RESULT error instead
+    of timing out, and invokes `on_eof()` when a non-TTY stream closes.
+    """
     stream = stream if stream is not None else sys.stdin
 
+    def _enqueue(item):
+        try:
+            requests.put(item, block=False)
+        except queue.Full:
+            pass
+
     def _run():
-        for line in stream:
-            line = line.strip()
-            if line == "":
-                continue
-            try:
-                requests.put(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        try:
+            for line in stream:
+                line = line.strip()
+                if line == "":
+                    continue
+                try:
+                    _enqueue(json.loads(line))
+                except json.JSONDecodeError as e:
+                    _enqueue({"_parse_error": f"invalid JSON: {e}"})
+        except (UnicodeDecodeError, OSError) as e:
+            _enqueue({"_parse_error": f"stdin read error: {e}"})
+        finally:
+            if on_eof is not None:
+                try:
+                    is_tty = bool(getattr(stream, "isatty", lambda: False)())
+                except Exception:  # noqa: BLE001
+                    is_tty = False
+                if not is_tty:
+                    on_eof()
 
     t = threading.Thread(target=_run, daemon=True, name="write-stdin")
     t.start()
     return t
 
 
-def drain(requests, probe, emit):
-    """Run every queued request. Called from the poll loop. Never raises.
-
-    No fence is threaded in any more: each request carries the extent the
-    host resolved for its own target, and parse_request checks the write
-    against that.
-    """
-    while True:
+def drain(requests, probe, emit, max_per_tick=4):
+    """Run up to `max_per_tick` queued requests. Called from the poll loop. Never raises."""
+    processed = 0
+    while max_per_tick is None or processed < max_per_tick:
         try:
             raw = requests.get_nowait()
         except queue.Empty:
             return
+        processed += 1
+        if isinstance(raw, dict) and "_parse_error" in raw:
+            emit({"id": "", "ok": False, "error": str(raw["_parse_error"])})
+            continue
         try:
             req = parse_request(raw, _parse_int(raw.get("base"), "base"),
                                 _parse_int(raw.get("symbolSize"), "symbolSize"))
             result = apply_write(probe, req)
-            if not result["ok"]:
-                result["error"] = f"readback mismatch: {result['readback']}"
         except WriteRequestError as e:
             result = {"id": raw.get("id") if isinstance(raw, dict) else "",
                       "ok": False, "error": e.reason}

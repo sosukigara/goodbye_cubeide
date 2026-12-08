@@ -130,8 +130,13 @@ export function buildWatchPickItems(args: {
   const candidates = completionCandidates([...byName.keys(), ...infos.keys()]);
 
   // O(N * depth) ancestor tally instead of O(C * N) pairwise isUnder scan.
+  // Skip any container entries (struct/array) if present in symbols so group
+  // leaf counts reflect only actual pollable leaves.
   const underCount = new Map<string, number>();
-  for (const name of byName.keys()) {
+  for (const [name, sym] of byName) {
+    if (sym.kind === "struct" || sym.kind === "array") {
+      continue;
+    }
     underCount.set(name, (underCount.get(name) ?? 0) + 1);
     for (const anc of ancestorsOf(name)) {
       underCount.set(anc, (underCount.get(anc) ?? 0) + 1);

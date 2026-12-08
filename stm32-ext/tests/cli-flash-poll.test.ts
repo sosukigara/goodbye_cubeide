@@ -126,10 +126,7 @@ describe("stm32 flash", () => {
     expect(cap.flashCalls).toHaveLength(0);
   });
 
-  it("a failed flash is exit 2, the documented refusal class, not 1", async () => {
-    // The documented set is 0 / 2 (usage, resolve, refusal) / 3 / 5 / 6. A
-    // verify failure used to return 1, which is outside it: an agent that
-    // branches on the set has no branch for "the flash ran and failed".
+  it("a failed flash is exit 2 with normalized stage/error fields", async () => {
     const { deps, cap } = harness({
       flashRunner: async () => ({
         ok: false,
@@ -141,8 +138,36 @@ describe("stm32 flash", () => {
     const code = await main(["flash", STAGED_ELF, "--yes"], deps);
     expect(code).toBe(2);
     expect(json(cap)).toMatchObject({
-      ok: false, op: "flash", message: "verify failed at 0x08000000",
+      ok: false,
+      op: "flash",
+      stage: "op",
+      error: "verify failed at 0x08000000",
+      message: "verify failed at 0x08000000",
     });
+  });
+
+  it("maps no-probe flash failure to exit 3 and probe-busy to exit 5", async () => {
+    const noProbe = harness({
+      flashRunner: async () => ({
+        ok: false,
+        command: "pyocd load --target stm32g474retx fw.elf",
+        message: "ST-LINK が見つかりません。USB ケーブルの接続と拡張ボードの電源を確認してください",
+        details: [],
+      }),
+    });
+    expect(await main(["flash", STAGED_ELF, "--yes"], noProbe.deps)).toBe(3);
+    expect(json(noProbe.cap)).toMatchObject({ ok: false, op: "flash", stage: "op" });
+
+    const busy = harness({
+      flashRunner: async () => ({
+        ok: false,
+        command: "pyocd load --target stm32g474retx fw.elf",
+        message: "USB resource busy: probe in use",
+        details: [],
+      }),
+    });
+    expect(await main(["flash", STAGED_ELF, "--yes"], busy.deps)).toBe(5);
+    expect(json(busy.cap)).toMatchObject({ ok: false, op: "flash", stage: "op" });
   });
 });
 

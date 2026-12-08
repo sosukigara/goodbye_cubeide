@@ -1,9 +1,23 @@
+import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { BuildPanelState } from "../build/backend.js";
 import { EXT_VERSION } from "../version.js";
 
 export const BUILD_PANEL_VIEW_TYPE = "stm32ext.build";
 export const BUILD_PANEL_TITLE = "STM32 Build";
+
+function makeNonce(): string {
+  return randomBytes(16).toString("base64");
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 const BUILD_CSS = `<style>`
   + `*,*::before,*::after{box-sizing:border-box}`
@@ -67,7 +81,8 @@ const BUILD_CSS = `<style>`
   + `.diag-loc{flex:0 1 auto;opacity:.85;white-space:nowrap}`
   + `.diag-msg{flex:1 1 auto;color:var(--vscode-foreground,#ccc);word-break:break-word}`
   + `.empty{opacity:.62;padding:6px 8px;font-size:.92em}`
-  + `.more{opacity:.6;padding:4px 8px;font-size:.84em;font-family:var(--vscode-editor-font-family,monospace)}`
+  + `.more{padding:6px 8px;display:flex;align-items:center;gap:8px}`
+  + `.more-btn{padding:3px 10px;font-size:.84em;font-family:var(--vscode-editor-font-family,monospace)}`
   + `.cause{white-space:pre-wrap;font-family:var(--vscode-editor-font-family,monospace);font-size:.88em;opacity:.92;margin:10px 0 0;padding:10px 12px;border-radius:8px;background:rgba(241,76,76,.09);border:1px solid rgba(241,76,76,.26);border-left:3px solid var(--vscode-testing-iconFailed,#f14c4c)}`
   + `.cause:empty{display:none}`
   + `::-webkit-scrollbar{width:10px;height:10px}`
@@ -91,9 +106,25 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `const flashBtn = q('[data-testid="build-flash"]');`
   + `const copyBtn = q('[data-testid="build-copy"]');`
   + `const filterBtns = Array.from(document.querySelectorAll('[data-filter]'));`
+  + `const DIAG_CAP = 100;`
   + `let lastState = null;`
   + `let activeFilter = 'all';`
+  + `let showAllDiags = false;`
   + `let copyTimer = null;`
+  + `try {`
+  + ` const saved = typeof vscode.getState === 'function' ? vscode.getState() : null;`
+  + ` if (saved && (saved.activeFilter === 'all' || saved.activeFilter === 'error' || saved.activeFilter === 'warning')) activeFilter = saved.activeFilter;`
+  + `} catch (_) {}`
+  + `function saveUiState() {`
+  + ` try { if (typeof vscode.setState === 'function') vscode.setState({ activeFilter: activeFilter }); } catch (_) {}`
+  + `}`
+  + `function clampPercent(v) {`
+  + ` const n = Number(v);`
+  + ` if (!isFinite(n)) return 0;`
+  + ` if (n < 0) return 0;`
+  + ` if (n > 100) return 100;`
+  + ` return Math.round(n);`
+  + `}`
   + `function getFilteredDiags(list) {`
   + ` if (activeFilter === 'error') return list.filter((d) => d.kind !== 'warning');`
   + ` if (activeFilter === 'warning') return list.filter((d) => d.kind === 'warning');`
@@ -103,7 +134,7 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + ` for (let i = 0; i < filterBtns.length; i += 1) {`
   + `  const btn = filterBtns[i];`
   + `  const on = btn.getAttribute('data-filter') === activeFilter;`
-  + `  btn.classList.toggle('active', on);`
+  + `  if (btn.classList && typeof btn.classList.toggle === 'function') btn.classList.toggle('active', on);`
   + `  btn.setAttribute('aria-pressed', on ? 'true' : 'false');`
   + ` }`
   + `}`
@@ -124,7 +155,8 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `  diags.appendChild(li);`
   + `  return;`
   + ` }`
-  + ` for (let i = 0; i < filtered.length && i < 100; i += 1) {`
+  + ` const limit = showAllDiags ? filtered.length : Math.min(filtered.length, DIAG_CAP);`
+  + ` for (let i = 0; i < limit; i += 1) {`
   + `  const d = filtered[i];`
   + `  const isWarn = d.kind === 'warning';`
   + `  const li = document.createElement('li');`
@@ -137,17 +169,29 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `  a.appendChild(tag); a.appendChild(loc); a.appendChild(msg);`
   + `  li.appendChild(a); diags.appendChild(li);`
   + ` }`
-  + ` if (filtered.length > 100) {`
-  + `  const li = document.createElement('li'); li.className = 'more'; li.textContent = '他 ' + (filtered.length - 100) + ' 件'; diags.appendChild(li);`
+  + ` if (!showAllDiags && filtered.length > DIAG_CAP) {`
+  + `  const li = document.createElement('li'); li.className = 'more';`
+  + `  const btn = document.createElement('button');`
+  + `  btn.type = 'button';`
+  + `  btn.className = 'more-btn';`
+  + `  btn.setAttribute('data-testid', 'build-show-all');`
+  + `  btn.textContent = '他 ' + (filtered.length - DIAG_CAP) + ' 件をすべて表示';`
+  + `  btn.addEventListener('click', () => { showAllDiags = true; renderDiags(lastState); });`
+  + `  li.appendChild(btn); diags.appendChild(li);`
   + ` }`
   + `}`
-  + `function paint(state, progress) {`
+  + `function paintProgress(progress) {`
+  + ` if (!progress || progress.percent === null || progress.percent === undefined) return;`
+  + ` const p = clampPercent(progress.percent);`
+  + ` if (pct) pct.textContent = p + '%';`
+  + ` if (bar) bar.value = p;`
+  + `}`
+  + `function paintState(state) {`
   + ` const st = (state && state.status) || 'idle';`
   + ` const label = st === 'ok' ? '成功' : st === 'failed' ? '失敗' : st === 'running' ? 'ビルド中' : '待機';`
   + ` if (pill) { pill.textContent = label; pill.className = 'pill ' + (st === 'ok' ? 'ok' : st === 'failed' ? 'bad' : st === 'running' ? 'run' : 'idle'); }`
   + ` let p = 0;`
-  + ` if (progress && progress.percent !== null && progress.percent !== undefined) p = progress.percent;`
-  + ` else if (state && state.buildPercent !== undefined) p = state.buildPercent;`
+  + ` if (state && state.buildPercent !== undefined && state.buildPercent !== null) p = clampPercent(state.buildPercent);`
   + ` else if (st === 'ok') p = 100;`
   + ` if (pct) pct.textContent = p + '%';`
   + ` if (bar) { bar.value = p; bar.className = st === 'ok' ? 'ok' : st === 'failed' ? 'bad' : ''; }`
@@ -184,9 +228,9 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + ` const done = () => {`
   + `  if (!copyBtn) return;`
   + `  copyBtn.textContent = 'コピー済 ✓';`
-  + `  copyBtn.classList.add('copied');`
+  + `  if (copyBtn.classList && typeof copyBtn.classList.add === 'function') copyBtn.classList.add('copied');`
   + `  if (copyTimer) clearTimeout(copyTimer);`
-  + `  copyTimer = setTimeout(() => { copyBtn.textContent = '診断をコピー'; copyBtn.classList.remove('copied'); copyTimer = null; }, 1800);`
+  + `  copyTimer = setTimeout(() => { copyBtn.textContent = '診断をコピー'; if (copyBtn.classList && typeof copyBtn.classList.remove === 'function') copyBtn.classList.remove('copied'); copyTimer = null; }, 1800);`
   + ` };`
   + ` if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {`
   + `  navigator.clipboard.writeText(text).then(done, () => { fallbackCopy(text); done(); });`
@@ -195,7 +239,7 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `for (let i = 0; i < filterBtns.length; i += 1) {`
   + ` filterBtns[i].addEventListener('click', (e) => {`
   + `  const f = e.currentTarget && e.currentTarget.getAttribute('data-filter');`
-  + `  if (f === 'all' || f === 'error' || f === 'warning') { activeFilter = f; syncFilterButtons(); renderDiags(lastState); }`
+  + `  if (f === 'all' || f === 'error' || f === 'warning') { activeFilter = f; showAllDiags = false; saveUiState(); syncFilterButtons(); renderDiags(lastState); }`
   + ` });`
   + `}`
   + `if (copyBtn) copyBtn.addEventListener('click', copyDiagnostics);`
@@ -203,10 +247,10 @@ const BUILD_SCRIPT = `var __SEED = __BUILD_SEED__;`
   + `if (flashBtn) flashBtn.addEventListener('click', () => vscode.postMessage({ kind: 'build-flash' }));`
   + `window.addEventListener('message', (e) => {`
   + ` const m = (e && e.data) || {};`
-  + ` if (m.kind === 'build-state' && m.state) { lastState = m.state; paint(lastState, null); }`
-  + ` else if (m.kind === 'build-progress') paint(lastState, m);`
+  + ` if (m.kind === 'build-state' && m.state) { lastState = m.state; showAllDiags = false; paintState(lastState); }`
+  + ` else if (m.kind === 'build-progress') paintProgress(m);`
   + `});`
-  + `if (__SEED && __SEED.state) { lastState = __SEED.state; paint(lastState, null); }`;
+  + `if (__SEED && __SEED.state) { lastState = __SEED.state; paintState(lastState); }`;
 
 export interface BuildPanelSeed {
   readonly state: BuildPanelSnapshot;
@@ -224,23 +268,27 @@ export interface BuildPanelSnapshot {
   readonly failureCause?: string;
 }
 
-export function buildPanelHtml(seed: BuildPanelSeed): string {
+export function buildPanelHtml(seed: BuildPanelSeed, nonce: string = makeNonce()): string {
+  const safeNonce = escapeHtml(nonce);
   const encoded = JSON.stringify(seed)
     .replace(/&/g, "\\u0026")
     .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e");
-  const script = BUILD_SCRIPT.replace("__BUILD_SEED__", encoded);
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  const script = BUILD_SCRIPT.replace("__BUILD_SEED__", () => encoded);
   return `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">`
+    + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${safeNonce}';">`
     + `<meta name="viewport" content="width=device-width, initial-scale=1.0">`
-    + `<title>${BUILD_PANEL_TITLE}</title>${BUILD_CSS}</head>`
+    + `<title>${escapeHtml(BUILD_PANEL_TITLE)}</title>${BUILD_CSS}</head>`
     + `<body><div class="wrap">`
-    + `<div class="head"><h1>${BUILD_PANEL_TITLE} <span class="ver">v${EXT_VERSION}</span></h1></div>`
+    + `<div class="head"><h1>${escapeHtml(BUILD_PANEL_TITLE)} <span class="ver">v${escapeHtml(EXT_VERSION)}</span></h1></div>`
     + `<p class="sub">Ninja + ccache ビルド。エラーはクリックでジャンプします。</p>`
     + `<div class="bar" role="toolbar" aria-label="ビルド操作">`
     + `<button data-testid="build-run" type="button" title="Ninja でビルド">ビルド</button>`
     + `<button data-testid="build-flash" type="button" class="primary" title="ビルドして書込">ビルドして書込</button>`
     + `</div>`
-    + `<p class="status"><span class="pill idle" data-testid="build-pill">待機</span>`
+    + `<p class="status" aria-live="polite"><span class="pill idle" data-testid="build-pill">待機</span>`
     + `<span class="pct" data-testid="build-pct">0%</span>`
     + `<span class="counts">`
     + `<span class="count-pill err zero" data-testid="build-err-count">エラー 0</span>`
@@ -255,12 +303,12 @@ export function buildPanelHtml(seed: BuildPanelSeed): string {
     + `<button type="button" class="filter-btn" data-testid="build-filter-error" data-filter="error" aria-pressed="false">エラーのみ</button>`
     + `<button type="button" class="filter-btn" data-testid="build-filter-warning" data-filter="warning" aria-pressed="false">警告のみ</button>`
     + `</div>`
-    + `<button type="button" class="copy-btn" data-testid="build-copy" title="表示中の診断をクリップボードにコピー">診断をコピー</button>`
+    + `<button type="button" class="copy-btn" data-testid="build-copy" title="表示中の診断をクリップボードにコピー" disabled>診断をコピー</button>`
     + `</div>`
     + `<ul class="diags" data-testid="build-diags"></ul>`
-    + `<p class="cause" data-testid="build-cause"></p>`
+    + `<p class="cause" data-testid="build-cause" aria-live="polite"></p>`
     + `</div>`
-    + `<script>${script}</` + `script>`
+    + `<script nonce="${safeNonce}">${script}</` + `script>`
     + `</body></html>`;
 }
 
@@ -278,7 +326,7 @@ let postTarget: vscode.Webview | undefined;
 
 export function mountBuildPanel(webview: vscode.Webview, seed: BuildPanelSeed): void {
   postTarget = webview;
-  webview.options = { enableScripts: true, enableCommandUris: true };
+  webview.options = { enableScripts: true, enableCommandUris: ["stm32ext.openBuildDiag"] };
   webview.html = buildPanelHtml(seed);
 }
 

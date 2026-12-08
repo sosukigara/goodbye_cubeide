@@ -3,12 +3,13 @@
 // guide paragraphs, no "(生監視)" style parentheticals.
 import { describe, expect, it } from "vitest";
 import { Script } from "node:vm";
+import { readFileSync } from "node:fs";
 import { renderSidebar, SIDEBAR_SECTIONS } from "../src/panels/sidebar.js";
 import { SIDEBAR_PANEL_DEFAULT_STATE } from "../src/panels/sidebar.js";
 
 function scriptsOf(html: string): string[] {
   const out: string[] = [];
-  const re = /<script>([\s\S]*?)<\/script>/g;
+  const re = /<script\b[^>]*>([\s\S]*?)<\/script>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     out.push(m[1] ?? "");
@@ -95,3 +96,66 @@ describe("sidebar html", () => {
   });
 });
 
+
+describe("sidebar security, hero, and visual assets", () => {
+  it("emits a strict CSP header with matching script nonce", () => {
+    const html = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE, 15, "test-nonce-123");
+    expect(html).toContain(
+      `content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-test-nonce-123';"`
+    );
+    expect(html).toContain(`<script nonce="test-nonce-123">`);
+    // Default invocation generates a non-empty random nonce.
+    const auto1 = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE);
+    const auto2 = renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE);
+    const m1 = /script-src 'nonce-([^']+)'/.exec(auto1);
+    const m2 = /script-src 'nonce-([^']+)'/.exec(auto2);
+    expect(m1?.[1]).toBeTruthy();
+    expect(m2?.[1]).toBeTruthy();
+    expect(m1?.[1]).not.toBe(m2?.[1]);
+  });
+
+  it("escapes single quotes and renders diagnostic error tooltips", () => {
+    const html = renderSidebar({
+      ...SIDEBAR_PANEL_DEFAULT_STATE,
+      diagnostics: [
+        { file: "src/main.c", line: 42, col: 7, kind: "error", message: "undeclared 'foo'", raw: "src/main.c:42:7: error: undeclared 'foo'" },
+      ],
+    });
+    expect(html).toContain("&#39;foo&#39;");
+    expect(html).toContain('title="src/main.c:42:7 — undeclared &#39;foo&#39;"');
+  });
+
+  it("renders command center hero header, quick actions, and accessible section headers", () => {
+    const html = renderSidebar({
+      ...SIDEBAR_PANEL_DEFAULT_STATE,
+      projects: [{ name: "unit_swerve", dir: "/fw/unit_swerve" }],
+      selectedDir: "/fw/unit_swerve",
+      elfPath: "/fw/unit_swerve/build-ext/unit_swerve.elf",
+      graphSeries: ["drive.kp"],
+    });
+    expect(html).toContain('data-testid="hero-header"');
+    expect(html).toContain('data-testid="hero-project"');
+    expect(html).toContain("unit_swerve");
+    expect(html).toContain("unit_swerve.elf");
+    expect(html).toContain('data-testid="qa-build"');
+    expect(html).toContain('data-testid="qa-build-flash"');
+    expect(html).toContain('data-testid="qa-live-toggle"');
+    expect(html).toContain('tabindex="0" role="button" aria-expanded="true"');
+    expect(html).toContain('class="rm-s"');
+    expect(html).not.toContain("QuickPick");
+  });
+
+  it("ships a monochrome 24x24 Activity Bar SVG and a valid 128x128 PNG icon", () => {
+    const svg = readFileSync(new URL("../resources/stm32.svg", import.meta.url), "utf8");
+    expect(svg).toContain('viewBox="0 0 24 24"');
+    expect(svg).toContain('fill="none"');
+    expect(svg).toContain('stroke="currentColor"');
+    expect(svg).not.toMatch(/fill="#[0-9a-fA-F]+"/);
+
+    const png = readFileSync(new URL("../resources/icon.png", import.meta.url));
+    // PNG magic header + IHDR width/height = 128x128
+    expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    expect(png.readUInt32BE(16)).toBe(128);
+    expect(png.readUInt32BE(20)).toBe(128);
+  });
+});

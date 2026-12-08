@@ -457,45 +457,37 @@ def test_fixture_bitfields_resolve_with_the_dwarf3_encoding(fixture_elf):
 
 
 def test_fixture_bitfields_resolve_with_the_dwarf2_encoding(fixture_elf_dwarf2):
-    """DW_AT_bit_offset counts from the storage unit, so it needs re-anchoring."""
+    """DW_AT_bit_offset is MSB-relative; on little-endian ARM it converts to LSB."""
     res = resolve(fixture_elf_dwarf2, args=["--all-members"])
     assert res["unresolved"] == []
     by_name = {s["name"]: s for s in res["symbols"]}
-    assert by_name["bits.a"]["kind"] == "bitfield"
-    assert by_name["bits.a"]["bit_size"] == 3
-    # bit_offset 29 inside a 4 byte unit that starts at byte 48 lands on byte
-    # 51 bit 5. Treating DW_AT_bit_offset as an absolute bit offset would
-    # report byte 3 instead, i.e. the wrong field entirely.
-    assert by_name["bits.a"]["offset"] == 51
-    assert by_name["bits.a"]["bit_offset"] == 5
-    assert by_name["bits.b"]["offset"] == 51
-    assert by_name["bits.b"]["bit_offset"] == 0
-    assert by_name["bits.c"]["offset"] == 50
-    assert by_name["bits.c"]["bit_offset"] == 7
-    assert by_name["wide_bits"]["offset"] == 54
-    assert by_name["wide_bits"]["bit_offset"] == 7
+    for name, bit_size, byte_off, bit_off in [
+            ("bits.a", 3, 48, 0), ("bits.b", 5, 48, 3), ("bits.c", 1, 49, 0),
+            ("wide_bits", 9, 52, 0)]:
+        leaf = by_name[name]
+        assert leaf["kind"] == "bitfield", leaf
+        assert leaf["bit_size"] == bit_size, leaf
+        assert leaf["offset"] == byte_off, leaf
+        assert leaf["bit_offset"] == bit_off, leaf
     assert by_name["wide_bits"]["size"] == 2
+    assert by_name["bits.a"]["size"] == 1
 
 
-def test_fixture_anonymous_members_get_stable_synthesized_names(fixture_elf):
+def test_fixture_anonymous_members_flatten_transparently(fixture_elf):
     res = resolve(fixture_elf, args=["--all-members"])
     names = [s["name"] for s in res["symbols"]]
-    assert "10.req_active" in names, names
-    assert "10.level" in names
-    assert "11.ticks" in names
-    assert "11.bias" in names
-    # a synthesized segment is a bare declaration index, never a blank
+    assert "req_active" in names, names
+    assert "level" in names
+    assert "ticks" in names
+    assert "bias" in names
+    # No synthetic numeric segments like `10.req_active`
+    assert not [n for n in names if n.startswith("10.") or n.startswith("11.")]
     assert not [n for n in names if n.startswith(".") or n.endswith(".")]
-    # the anonymous members are tree nodes too; nothing was dropped
+    # Named member holding an anonymous struct type still keeps its member path
     nodes = {n["path"]: n for n in containers(res["tree"])}
-    assert nodes["10"]["kind"] == "struct"
-    assert nodes["10"]["type"] == "struct <anonymous>"
-    assert len(nodes["10"]["children"]) == 2
-    assert nodes["11"]["size"] == 8
-    # two anonymous levels under a named member
     assert "nested.inner.deep" in names
     assert nodes["nested.inner"]["type"] == "struct <anonymous>"
-    # declaration order decides the segment, and it is stable across runs
+    # Ordering is stable across runs
     again = resolve(fixture_elf, args=["--all-members"])
     assert [s["name"] for s in again["symbols"]] == names
 
@@ -675,7 +667,9 @@ def test_catalog_lists_every_ram_variable_with_display(catalog_elf):
     res = resolve(catalog_elf, args=["--all-members", "--catalog"])
     assert isinstance(res["catalog_skipped"], int)
     names = {r["name"] for r in res["roots"]}
-    assert "debug" in names
+    # `debug` is already represented by the DebugGlobal tree, so catalog skips
+    # duplicating it while still listing all other RAM variables.
+    assert "debug" not in names
     assert "extra_ticks" in names
     assert "noinit_blob" in names
     for root in res["roots"]:
@@ -684,19 +678,21 @@ def test_catalog_lists_every_ram_variable_with_display(catalog_elf):
         assert root["address"].startswith("0x")
         assert root["size"] > 0
         assert isinstance(root["display"], str) and root["display"]
-    dbg = next(r for r in res["roots"] if r["name"] == "debug")
-    assert dbg["kind"] == "struct"
-    assert dbg["display"] == "debug"
-    assert {c["path"] for c in dbg["children"]} >= {
-        "debug.counter", "debug.delta", "debug.sub"}
     scalar = next(r for r in res["roots"] if r["name"] == "extra_ticks")
     assert scalar["kind"] == "scalar"
     assert scalar.get("children", []) == []
     assert scalar["size"] == 4
-    assert "debug.counter" in res["index"]
-    assert "debug.sub.level" in res["index"]
+    blob = next(r for r in res["roots"] if r["name"] == "noinit_blob")
+    assert blob["kind"] == "array"
+    assert len(blob["children"]) == 8
+    # Scalar globals stay in index; container roots (arrays/structs) do NOT
+    # pollute index/symbols as pollable leaves — only their element leaves do.
     assert "extra_ticks" in res["index"]
-    assert "noinit_blob" in res["index"]
+    assert "noinit_blob" not in res["index"]
+    assert "noinit_blob[0]" in res["index"]
+    assert "counter" in res["index"]
+    assert "sub.level" in res["index"]
+    assert "debug.counter" not in res["index"]
 
 
 def test_catalog_is_additive_and_absent_without_flag(catalog_elf):
@@ -979,7 +975,8 @@ def test_array_catalog_global_has_element_leaves(array_elf):
     assert cal["kind"] == "array"
     assert len(cal["children"]) == 4
     names = [s["name"] for s in res["symbols"] if "cal_table" in s["name"]]
-    assert names == ["cal_table"] + [f"cal_table[{i}]" for i in range(4)]
+    assert names == [f"cal_table[{i}]" for i in range(4)]
+    assert "cal_table" not in res["index"]
     for i in range(4):
         assert res["index"][f"cal_table[{i}]"]["kind"] == "float"
         assert res["index"][f"cal_table[{i}]"]["size"] == 4
@@ -995,3 +992,119 @@ def test_array_fallback_backend_agrees(array_elf, tmp_path):
     assert fallback["symbols"] == reference["symbols"]
     assert fallback["tree"] == reference["tree"]
     assert fallback["index"] == reference["index"]
+
+
+# ---------------------------------------------------------------------------
+# Focused unit tests for DWARF correctness, array capping, locations, cache
+# ---------------------------------------------------------------------------
+
+def test_member_loc_expression_parsing_bytes_and_readelf():
+    mod = _load_resolver_module()
+    # DW_OP_plus_uconst 12 -> 12
+    assert mod._eval_member_loc_bytes([0x23, 12]) == 12
+    # DW_OP_constu 16, DW_OP_plus -> 16
+    assert mod._eval_member_loc_bytes([0x10, 16, 0x22]) == 16
+    # DW_OP_lit4, DW_OP_plus -> 4
+    assert mod._eval_member_loc_bytes([0x34, 0x22]) == 4
+    # Dynamic / virtual-base op (DW_OP_deref = 0x06) -> None (never 0)
+    assert mod._eval_member_loc_bytes([0x12, 0x06, 0x22]) is None
+
+    # readelf text parser
+    assert mod._parse_member_loc("4") == 4
+    assert mod._parse_member_loc("2 byte block: 23 0c \t(DW_OP_plus_uconst: 12)") == 12
+    assert mod._parse_member_loc("3 byte block: 10 08 22 \t(DW_OP_constu: 8; DW_OP_plus)") == 8
+    assert mod._parse_member_loc("2 byte block: 34 22 \t(DW_OP_lit4; DW_OP_plus)") == 4
+    # Must NEVER mistake block length "3" for offset on dynamic expressions
+    assert mod._parse_member_loc("3 byte block: 12 06 22 \t(DW_OP_dup; DW_OP_deref; DW_OP_plus)") is None
+
+
+def test_flexible_array_guard_and_inline_cap():
+    mod = _load_resolver_module()
+    # Unsigned-wrapped -1 upper_bound (0xffffffff) -> 0
+    assert mod._subrange_count({"upper_bound": 0xFFFFFFFF}) == 0
+    assert mod._subrange_count({"upper_bound": -1}) == 0
+    assert mod._subrange_count({"count": 0xFFFFFFFF}) == 0
+
+    # Large array (200 elements) is capped at MAX_INLINE_ARRAY (64) and flagged
+    u8 = {"tag": "DW_TAG_base_type", "name": "uint8_t", "byte_size": 1, "encoding": 7}
+    arr = {
+        "tag": "DW_TAG_array_type",
+        "type": 1,
+        "children": [{"tag": "DW_TAG_subrange_type", "upper_bound": 199}],
+    }
+    by_off = {1: u8, 2: arr}
+    model = mod.DwarfModel(None, by_off.get)
+    root, flats = mod._catalog_root(model, 2, 0x20001000, "dma_buf", "dma_buf")
+    assert root["kind"] == "array"
+    assert len(root["children"]) == mod.MAX_INLINE_ARRAY == 64
+    assert root["truncated"] is True
+    assert root["totalElements"] == 200
+    assert len(flats) == 64
+    assert all(f["name"] != "dma_buf" for f in flats)
+
+
+def test_forward_declared_struct_resolves_via_complete_types():
+    mod = _load_resolver_module()
+    f32 = {"tag": "DW_TAG_base_type", "name": "float", "byte_size": 4, "encoding": 4}
+    fwd_motor = {"tag": "DW_TAG_structure_type", "name": "Motor", "declaration": True, "children": []}
+    full_motor = {
+        "tag": "DW_TAG_structure_type",
+        "name": "Motor",
+        "declaration": False,
+        "byte_size": 8,
+        "children": [
+            {"tag": "DW_TAG_member", "name": "vel", "type": 1, "loc": 0},
+            {"tag": "DW_TAG_member", "name": "torque", "type": 1, "loc": 4},
+        ],
+    }
+    by_off = {1: f32, 2: fwd_motor, 3: full_motor}
+    model = mod.DwarfModel(None, by_off.get, complete_types={("DW_TAG_structure_type", "Motor"): full_motor})
+    root, flats = mod._catalog_root(model, 2, 0x20002000, "g_motor", "g_motor")
+    assert root["kind"] == "struct"
+    assert root["size"] == 8
+    assert [c["name"] for c in root["children"]] == ["vel", "torque"]
+    assert [f["name"] for f in flats] == ["g_motor.vel", "g_motor.torque"]
+
+
+def test_virtual_inheritance_skipped_safely():
+    mod = _load_resolver_module()
+    u32 = {"tag": "DW_TAG_base_type", "name": "uint32_t", "byte_size": 4, "encoding": 7}
+    vbase = {
+        "tag": "DW_TAG_class_type",
+        "name": "VBase",
+        "byte_size": 4,
+        "children": [{"tag": "DW_TAG_member", "name": "vfield", "type": 1, "loc": 0}],
+    }
+    derived = {
+        "tag": "DW_TAG_class_type",
+        "name": "Derived",
+        "byte_size": 12,
+        "children": [
+            {"tag": "DW_TAG_inheritance", "type": 2, "virtuality": 1, "loc": None, "loc_present": True},
+            {"tag": "DW_TAG_member", "name": "own", "type": 1, "loc": 8},
+        ],
+    }
+    by_off = {1: u32, 2: vbase, 3: derived}
+    model = mod.DwarfModel(derived, by_off.get)
+    _tree, leaves_out = mod.build_tree(model, 0x20000000)
+    assert [l["name"] for l in leaves_out] == ["own"]
+
+
+def test_is_ram_section_filters_non_variable_sections():
+    mod = _load_resolver_module()
+    assert mod._is_ram_section(True, ".data", "SHT_PROGBITS") is True
+    assert mod._is_ram_section(True, ".bss", "SHT_NOBITS") is True
+    assert mod._is_ram_section(True, ".init_array", "SHT_INIT_ARRAY") is False
+    assert mod._is_ram_section(True, ".init_array", "SHT_PROGBITS") is False
+    assert mod._is_ram_section(True, ".fini_array", "SHT_PROGBITS") is False
+    assert mod._is_ram_section(True, ".got", "SHT_PROGBITS") is False
+    assert mod._is_ram_section(True, ".tdata", "SHT_PROGBITS") is False
+
+
+def test_cache_schema_v3_and_script_mtime(tmp_path):
+    mod = _load_resolver_module()
+    assert mod._CACHE_SCHEMA_VERSION == 3
+    dummy = tmp_path / "dummy.elf"
+    dummy.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    p = mod._cache_path(str(dummy), "arm-none-eabi-", "DebugGlobal", True)
+    assert p is not None and p.endswith(".json")

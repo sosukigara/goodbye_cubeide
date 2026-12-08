@@ -262,15 +262,27 @@ def test_an_unaligned_eight_byte_write_spans_three_words_and_keeps_the_outer_byt
 
 
 def test_each_word_is_read_immediately_before_it_is_written():
-    """A read-modify-write that read the whole member once would lose a concurrent
-    firmware update to the rest of the word."""
+    """Partial words are read immediately before write; full words (keep == 0) skip read32."""
     probe = FakeProbe()
-    seed(probe, 0x20001100, 0x00000000)
-    write_one(probe, size=8, value="0x0000000200000001")
+    seed(probe, 0x20001100, 0xAAAAAAAA)
+    seed(probe, 0x20001104, 0x00000000)
+    seed(probe, 0x20001108, 0xBBBBBBBB)
+    write_one(probe, address="0x20001101", size=8, value="0x0706050403020100")
     assert probe._target.calls == [
-        ("read32", 0x20001100), ("write32", 0x20001100),
-        ("read32", 0x20001104), ("write32", 0x20001104),
-        ("read32", 0x20001100), ("read32", 0x20001104),      # the readback
+        ("read32", 0x20001100), ("write32", 0x20001100),     # partial first word -> RMW
+        ("write32", 0x20001104),                              # full middle word -> keep==0, no read32
+        ("read32", 0x20001108), ("write32", 0x20001108),     # partial last word -> RMW
+        ("read32", 0x20001100), ("read32", 0x20001104), ("read32", 0x20001108),  # readback
+    ]
+
+
+def test_aligned_eight_byte_write_skips_redundant_read32():
+    probe = FakeProbe()
+    write_one(probe, address="0x20001100", size=8, value="0x0000000200000001")
+    assert probe._target.calls == [
+        ("write32", 0x20001100),
+        ("write32", 0x20001104),
+        ("read32", 0x20001100), ("read32", 0x20001104),      # readback only
     ]
 
 
@@ -370,3 +382,71 @@ def test_bool_and_float_land_as_the_bits_the_user_asked_for():
         | (((w0 >> 24) & 0xFF) << 16) | ((w1 & 0xFF) << 24)
     assert fbits == 1065353216                          # 1.0f, not the integer 1
     assert fbits != 1                                   # the exact failure
+
+
+# ------------------------------------------------------- audit fix regressions
+
+def test_bitfield_rmw_preserves_neighbouring_bits():
+    probe = FakeProbe()
+    seed(probe, 0x20001100, 0xFFFF00FF)
+    # Write 4-bit field at bitOffset=8..11 to 0xA, leaving bits 0..7 and 12..31 intact.
+    res = write_one(probe, address="0x20001100", size=4, value="10",
+                    bitOffset=8, bitSize=4)
+    assert res["ok"] is True
+    assert res["readback"] == "0xa"
+    assert probe._target.mem[0x20001100] == 0xFFFF0AFF
+    # Out-of-range bitfield value is refused
+    bad = write_one(probe, address="0x20001100", size=4, value="16",
+                    bitOffset=8, bitSize=4)
+    assert bad["ok"] is False
+
+
+def test_string_write_allows_widths_up_to_64_bytes():
+    probe = FakeProbe()
+    # 12-byte string "HELLO" (little-endian bytes)
+    raw = int.from_bytes(b"HELLO\x00" + b"\x00" * 6, "little")
+    res = write_one(probe, address="0x20001100", size=12, value=str(raw), kind="string")
+    assert res["ok"] is True
+    assert probe._target.writes == 3
+    # Non-string 12-byte write is still refused
+    bad = write_one(probe, address="0x20001100", size=12, value="1")
+    assert bad["ok"] is False
+
+
+@pytest.mark.parametrize("bad_addr", ["0x08000000", "0x00000000", "0xE000ED0C", "0xE0000000"])
+def test_sram_safety_fence_rejects_flash_and_scs(bad_addr):
+    probe = FakeProbe()
+    res = write_one(probe, address=bad_addr, size=4, value="1",
+                    base=bad_addr, symbolSize=4)
+    assert res["ok"] is False
+    assert "fence" in res["error"]
+    assert probe._target.writes == 0
+
+
+def test_drain_bounds_requests_per_tick_and_leading_zero_decimal():
+    probe = FakeProbe()
+    q = queue.Queue(maxsize=64)
+    for i in range(6):
+        q.put(req(id=f"w{i}", value="010"))  # leading-zero decimal parsed base 10 -> 10
+    out = []
+    live_write.drain(q, probe, out.append, max_per_tick=4)
+    assert len(out) == 4
+    assert all(r["ok"] and r["value"] == "0x0000000a" for r in out)
+    assert q.qsize() == 2
+    live_write.drain(q, probe, out.append, max_per_tick=4)
+    assert len(out) == 6
+    assert q.empty()
+
+
+def test_stdin_reader_emits_parse_error_and_calls_on_eof():
+    q = queue.Queue(maxsize=16)
+    eof_called = []
+    stream = io.StringIO("not-json\n")
+    t = live_write.start_stdin_reader(q, stream, on_eof=lambda: eof_called.append(True))
+    t.join(timeout=2)
+    assert eof_called == [True]
+    out = []
+    live_write.drain(q, FakeProbe(), out.append)
+    assert len(out) == 1
+    assert out[0]["ok"] is False
+    assert "invalid JSON" in out[0]["error"]

@@ -100,6 +100,13 @@ describe("poller contracts", () => {
     expect(csv).toBe("timestamp,address,name,value\nt,0x200000bc,sys.loop_hz,0x0000000a\n");
   });
 
+  it("formatCsv properly escapes commas, quotes, and newlines per RFC 4180", () => {
+    const csv = formatCsv([
+      { timestamp: "t", address: "0x200000bc", name: 'a,"b"\nc', value: "0x01" },
+    ]);
+    expect(csv).toBe('timestamp,address,name,value\nt,0x200000bc,"a,""b""\nc",0x01\n');
+  });
+
 
   it("drop rate: <1% is inside the sidecar's budget, >=1% is not", () => {
     expect(dropStats(3000, 2999).dropRate).toBeLessThan(0.01); // 0.03%
@@ -193,9 +200,11 @@ describe("allowlist writes", () => {
   it("motor/drive paths raise the motor-drive warning", () => {
     expect(isMotorDrivePath("drive.drive_mode")).toBe(true);
     expect(isMotorDrivePath("periph.dji_current")).toBe(true);
+    expect(isMotorDrivePath("motor[0].pwm")).toBe(true);
+    expect(isMotorDrivePath("drive[1].duty")).toBe(true);
     expect(isMotorDrivePath("sys.loop_hz")).toBe(false);
     const v = decideWrite(
-      { target: { name: "drive.drive_mode", address: "0x2000010c", size: 4 }, value: "0x1", confirmed: true },
+      { target: { name: "motor[0].pwm", address: "0x2000010c", size: 4 }, value: "0x1", confirmed: true },
       { base: 0x2000010c, size: 4 },
       STAMP,
     );
@@ -203,6 +212,34 @@ describe("allowlist writes", () => {
     if (v.ok) {
       expect(v.warning).toBe(MOTOR_DRIVE_WARNING);
     }
+  });
+
+  it("refuses non-positive/non-integer target.size, 32-bit overflow, and sanitizes auditLine", () => {
+    const zeroSize = decideWrite(
+      { target: { name: "sys.loop_hz", address: "0x200000bc", size: 0 }, value: "0x1", confirmed: true },
+      RANGE,
+      STAMP,
+    );
+    expect(zeroSize.ok).toBe(false);
+    const negSize = decideWrite(
+      { target: { name: "sys.loop_hz", address: "0x200000bc", size: -4 }, value: "0x1", confirmed: true },
+      RANGE,
+      STAMP,
+    );
+    expect(negSize.ok).toBe(false);
+    const overflow = decideWrite(
+      { target: { name: "high", address: "0xfffffffd", size: 4 }, value: "0x1", confirmed: true },
+      { base: 0xfffffffd, size: 4 },
+      STAMP,
+    );
+    expect(overflow.ok).toBe(false);
+    const sanitized = decideWrite(
+      { target: { name: "sys.loop_hz\r\nFAKE", address: "0x200000bc", size: 4 }, value: "1\n2", confirmed: true },
+      RANGE,
+      STAMP,
+    );
+    expect(sanitized.audit).not.toContain("\n");
+    expect(sanitized.audit).not.toContain("\r");
   });
 
   it("writeFlow gates every dispatch behind a modal and hands decideWrite the user's answer", () => {

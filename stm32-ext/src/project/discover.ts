@@ -3,7 +3,7 @@
 // (e.g. main/ holding unit_omni3/, unit_pc-stm/, ...). Pure fs logic so
 // vitest can assert against the real firmware tree (read-only).
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 
 export interface DiscoveredProject {
@@ -14,13 +14,20 @@ export interface DiscoveredProject {
 /** Directories never descended into during discovery. */
 const SKIP_DIRS = new Set(["node_modules", ".git", "build-ext", "Debug", "Release", "Debug-fast", ".vscode", "out"]);
 
+/** Default maximum recursion depth under container roots. */
+export const DEFAULT_DISCOVER_MAX_DEPTH = 3;
+
 /**
  * Find all STM32 projects under rootDir.
  * - root itself has .cproject -> [root] (single-project mode)
- * - otherwise depth-1 subdirs containing .cproject (container mode)
- * Sorted by name for stable UI order. Never writes.
+ * - otherwise recursively descends up to `maxDepth` (default 3), skipping
+ *   build/VCS/tool directories and not descending inside discovered projects.
+ * Sorted with natural case-insensitive ordering for stable UI order. Never writes.
  */
-export function discoverProjects(rootDir: string): DiscoveredProject[] {
+export function discoverProjects(
+  rootDir: string,
+  maxDepth: number = DEFAULT_DISCOVER_MAX_DEPTH,
+): DiscoveredProject[] {
   let rootStat;
   try {
     rootStat = statSync(rootDir);
@@ -33,35 +40,67 @@ export function discoverProjects(rootDir: string): DiscoveredProject[] {
   if (existsSync(join(rootDir, ".cproject"))) {
     return [{ name: basename(rootDir), dir: rootDir }];
   }
-  let entries;
-  try {
-    entries = readdirSync(rootDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
   const found: DiscoveredProject[] = [];
-  for (const dirent of entries) {
-    const entry = dirent.name;
-    if (SKIP_DIRS.has(entry)) {
-      continue;
+  const visited = new Set<string>();
+  try {
+    visited.add(realpathSync(rootDir));
+  } catch {
+    visited.add(rootDir);
+  }
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > maxDepth) {
+      return;
     }
-    const full = join(rootDir, entry);
-    let isDir = dirent.isDirectory();
-    if (!isDir && dirent.isSymbolicLink()) {
-      try {
-        isDir = statSync(full).isDirectory();
-      } catch {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const dirent of entries) {
+      const entry = dirent.name;
+      if (SKIP_DIRS.has(entry)) {
         continue;
       }
+      const full = join(dir, entry);
+      let isDir = dirent.isDirectory();
+      if (!isDir && dirent.isSymbolicLink()) {
+        try {
+          isDir = statSync(full).isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      if (!isDir) {
+        continue;
+      }
+      let real: string;
+      try {
+        real = realpathSync(full);
+      } catch {
+        real = full;
+      }
+      if (visited.has(real)) {
+        continue;
+      }
+      visited.add(real);
+      if (existsSync(join(full, ".cproject"))) {
+        found.push({ name: entry, dir: full });
+        continue;
+      }
+      if (depth < maxDepth) {
+        walk(full, depth + 1);
+      }
     }
-    if (!isDir) {
-      continue;
-    }
-    if (existsSync(join(full, ".cproject"))) {
-      found.push({ name: entry, dir: full });
-    }
-  }
-  found.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  };
+
+  walk(rootDir, 1);
+  found.sort(
+    (a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+      || a.dir.localeCompare(b.dir),
+  );
   return found;
 }
 

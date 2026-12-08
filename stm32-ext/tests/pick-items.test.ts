@@ -188,4 +188,39 @@ describe("selecting a group really does poll every leaf under it", () => {
       expect(s.size).toBeGreaterThan(0);
     }
   });
+
+  it("reports exact leaf count for a struct even if a container symbol is present", () => {
+    const withContainer: ResolvedSymbol[] = [
+      {
+        name: "motor",
+        address: "0x20001000",
+        offset: 0,
+        size: 12,
+        type: "Motor",
+        kind: "struct",
+        signed: false,
+      },
+      leaf("motor.x", 0),
+      leaf("motor.y", 4),
+      leaf("motor.z", 8),
+    ];
+    const motorRoot: PickTreeNode = {
+      name: "motor",
+      path: "motor",
+      type: "Motor",
+      kind: "struct",
+      children: [
+        { name: "x", path: "motor.x", type: "float", kind: "float" },
+        { name: "y", path: "motor.y", type: "float", kind: "float" },
+        { name: "z", path: "motor.z", type: "float", kind: "float" },
+      ],
+    };
+    const byLabel = pickableByLabel({
+      symbols: withContainer,
+      tree: null,
+      catalogRoots: [motorRoot],
+    });
+    expect(byLabel.get("motor")?.description).toContain("3 leaves");
+    expect(byLabel.get("motor")?.description).not.toContain("4 leaves");
+  });
 });

@@ -66,12 +66,47 @@ export function classifySource(fileName: string): SourceKind | undefined {
   return undefined;
 }
 
+function compileExclusionMatcher(patterns: readonly string[]): (relPath: string) => boolean {
+  if (patterns.length === 0) {
+    return () => false;
+  }
+  const matchers: Array<(p: string) => boolean> = [];
+  for (const raw of patterns) {
+    const p = raw.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (p === "") {
+      continue;
+    }
+    if (p.includes("*")) {
+      const escaped = p
+        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*\*/g, "\u0000")
+        .replace(/\*/g, "[^/]*")
+        .replace(/\u0000/g, ".*");
+      const re = new RegExp(`^${escaped}(?:/.*)?$`);
+      matchers.push((rel) => re.test(rel));
+    } else if (p.endsWith("/")) {
+      const dir = p.slice(0, -1);
+      matchers.push((rel) => rel === dir || rel.startsWith(p));
+    } else {
+      const prefix = `${p}/`;
+      matchers.push((rel) => rel === p || rel.startsWith(prefix));
+    }
+  }
+  return (relPath: string) => matchers.some((m) => m(relPath));
+}
+
 /** Walk sourceEntries (e.g. ["Core", "Drivers"]) under projectRoot. Pure read. */
-export function discoverSources(projectRoot: string, sourceEntries: readonly string[]): DiscoverResult {
+export function discoverSources(
+  projectRoot: string,
+  sourceEntries: readonly string[],
+  exclusions: readonly string[] = [],
+): DiscoverResult {
   const sources: DiscoveredSource[] = [];
   const warnings: string[] = [];
   const visitedDirs = new Set<string>();
-  const visit = (dirAbs: string): void => {
+  const isExcluded = compileExclusionMatcher(exclusions);
+
+  const visit = (dirAbs: string, skipDotDirs: boolean): void => {
     if (visitedDirs.has(dirAbs)) {
       return;
     }
@@ -88,7 +123,15 @@ export function discoverSources(projectRoot: string, sourceEntries: readonly str
     for (let i = 0; i < entries.length; i++) {
       const dirent = entries[i]!;
       const name = dirent.name;
+      if (skipDotDirs && name.startsWith(".")) {
+        continue;
+      }
       const abs = join(dirAbs, name);
+      const relRaw = relative(projectRoot, abs);
+      const relPosix = sep === "/" ? relRaw : relRaw.split(sep).join("/");
+      if (isExcluded(relPosix)) {
+        continue;
+      }
       let isDir = dirent.isDirectory();
       if (!isDir && dirent.isSymbolicLink()) {
         try {
@@ -99,13 +142,12 @@ export function discoverSources(projectRoot: string, sourceEntries: readonly str
         }
       }
       if (isDir) {
-        visit(abs);
+        visit(abs, skipDotDirs);
         continue;
       }
       const kind = classifySource(name);
       if (kind !== undefined) {
-        const rel = relative(projectRoot, abs);
-        sources.push({ absPath: abs, relPath: sep === "/" ? rel : rel.split(sep).join("/"), kind });
+        sources.push({ absPath: abs, relPath: relPosix, kind });
       }
     }
   };
@@ -126,7 +168,7 @@ export function discoverSources(projectRoot: string, sourceEntries: readonly str
       warnings.push(`discoverSources: source entry "${entry}" is not a directory; skipped`);
       continue;
     }
-    visit(abs);
+    visit(abs, entry === "." || entry === "");
   }
   return { sources, warnings };
 }
@@ -146,17 +188,21 @@ export interface RenderArgs {
   readonly includesAbs: readonly string[];
   /** Absolute path of the Debug build dir used for relative -I resolution note. */
   readonly debugBuildDirAbs: string;
+  /** Target host platform for shell quoting (defaults to process.platform). */
+  readonly platform?: NodeJS.Platform;
 }
 
 // CubeIDE-only analysis flags: -fcyclomatic-complexity exists solely in
 // STMicroelectronics' patched "GNU Tools for STM32" GCC fork and only emits
 // .cyclo side reports (zero codegen effect). Stock arm-none-eabi-gcc rejects
 // it, so it is dropped here and the drop is recorded in the ninja header.
-// -fstack-usage is kept verbatim (supported upstream, .su side files only).
+// -fstack-usage is kept verbatim when ccache is off, and dropped when ccache is
+// active because .su side-file emission disables caching on many ccache versions.
 const ANALYSIS_FLAGS = "-fstack-usage";
 const DROPPED_ANALYSIS_FLAGS = "-fcyclomatic-complexity";
 
 const SAFE_SHELL_RE = /^[A-Za-z0-9_@%+=:,./-]+$/;
+const SAFE_WIN_SHELL_RE = /^[A-Za-z0-9_@%+=:,./\\-]+$/;
 const NINJA_PATH_SPECIAL_RE = /[$ :\n]/;
 
 /** Escape a path for Ninja `build` / `default` statements ($ -> $$, space -> $ , : -> $:). */
@@ -169,11 +215,24 @@ function ninjaEscapePath(p: string): string {
 
 /**
  * Quote a single argument for a Ninja `command = ...` line (which Ninja expands
- * `$vars` on before passing to `/bin/sh -c`). Safe bare tokens pass through
- * unchanged; tokens with spaces, quotes, `$`, or shell metacharacters are
- * double-quoted with proper shell and Ninja `$` escaping.
+ * `$vars` on before passing to `/bin/sh -c` on POSIX or `cmd.exe` on Windows).
+ * Safe bare tokens pass through unchanged; tokens with spaces, quotes, `$`, or
+ * shell metacharacters are double-quoted with platform-appropriate escaping.
  */
-function ninjaShellArg(s: string): string {
+export function ninjaShellArg(s: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    if (SAFE_WIN_SHELL_RE.test(s)) {
+      return s;
+    }
+    // Windows CreateProcess/cmd.exe: only backslashes immediately preceding a
+    // double quote or at the end of the quoted string need doubling; Ninja
+    // still expands `$` so literal `$` becomes `$$`.
+    const escaped = s
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, "$1$1")
+      .replace(/\$/g, () => "$$");
+    return `"${escaped}"`;
+  }
   if (SAFE_SHELL_RE.test(s)) {
     return s;
   }
@@ -185,8 +244,8 @@ function ninjaShellArg(s: string): string {
   return `"${escaped}"`;
 }
 
-function formatDefineFlag(d: string): string {
-  return ninjaShellArg(`-D${d}`);
+function formatDefineFlag(d: string, platform: NodeJS.Platform): string {
+  return ninjaShellArg(`-D${d}`, platform);
 }
 
 function joinNonEmpty(parts: readonly string[]): string {
@@ -224,6 +283,21 @@ export function optimizationFlag(suffix: string | undefined): { flag: string; no
   }
 }
 
+/** Render the .cproject C languagestandard suffix: gnu11 -> -std=gnu11, iso99 -> -std=c99. */
+export function cStdFlag(cStandard: string | undefined): string {
+  if (cStandard === undefined || cStandard === "") {
+    return "-std=gnu11";
+  }
+  const isoM = /^iso(\d+)$/i.exec(cStandard);
+  if (isoM !== null) {
+    return `-std=c${isoM[1] as string}`;
+  }
+  if (cStandard.startsWith("-std=")) {
+    return cStandard;
+  }
+  return `-std=${cStandard}`;
+}
+
 /** Render the .cproject languagestandard suffix the way CubeIDE does: gnupp20 -> -std=gnu++20. */
 export function cxxStdFlag(cppStandard: string): string {
   const gnuM = /^gnupp(\d+)$/i.exec(cppStandard);
@@ -243,27 +317,41 @@ export function cxxStdFlag(cppStandard: string): string {
   return "-std=gnu++20";
 }
 
-function debugConfigOf(cfg: ProjectConfig): { debugLevel: string; cppStandard: string; optimizationRaw: string | undefined } {
+function debugConfigOf(cfg: ProjectConfig): {
+  name: string;
+  debugLevel: string;
+  cStandard: string | undefined;
+  cppStandard: string;
+  optimizationRaw: string | undefined;
+  noExceptions: boolean | undefined;
+  noRtti: boolean | undefined;
+} {
   const lower = cfg.configurations.find((c) => c.name.toLowerCase() === "debug") ?? cfg.configurations[0];
   return {
+    name: lower?.name ?? "Debug",
     debugLevel: lower?.debugLevel ?? "g3",
+    cStandard: lower?.cStandard,
     cppStandard: lower?.cppStandard ?? "gnupp20",
     optimizationRaw: lower?.optimizationRaw,
+    noExceptions: lower?.noExceptions,
+    noRtti: lower?.noRtti,
   };
 }
 
-function objOf(relPath: string): string {
-  const dot = relPath.lastIndexOf(".");
-  const slash = relPath.lastIndexOf("/");
-  if (dot > slash) {
-    return `obj/${relPath.slice(0, dot)}.o`;
-  }
-  return `obj/${relPath}.o`;
+/** Map a source relative path to an object path under obj/, preserving the extension to prevent collisions. */
+export function objOf(relPath: string): string {
+  const safeParts = relPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((p) => p !== "" && p !== ".")
+    .map((p) => (p === ".." ? "_up_" : p));
+  return `obj/${safeParts.join("/")}.o`;
 }
 
 /** Pure renderer: RenderArgs -> build.ninja text. No fs access. */
 export function renderNinja(args: RenderArgs): string {
   const { cfg, outDirAbs, artifactName, sources, useCcache, linkerAbs, includesAbs, debugBuildDirAbs } = args;
+  const platform = args.platform ?? process.platform;
   const prefix = cfg.toolchainPrefix !== "" ? cfg.toolchainPrefix : "arm-none-eabi-";
   const cc = `${prefix}gcc`;
   const cxx = `${prefix}g++`;
@@ -272,6 +360,7 @@ export function renderNinja(args: RenderArgs): string {
   // Parser yields the verbatim suffix ("g3"); the GCC flag is "-"+suffix.
   const debugFlag = dbg.debugLevel !== "" ? `-${dbg.debugLevel}` : "-g3";
   const mcuFlags = cfg.mcuFlags.argv.join(" ");
+  const analysisFlags = useCcache ? "" : ANALYSIS_FLAGS;
 
   const defineFlags: string[] = [];
   let hasDebugDefine = false;
@@ -283,7 +372,7 @@ export function renderNinja(args: RenderArgs): string {
     if (d === "DEBUG") {
       hasDebugDefine = true;
     }
-    defineFlags.push(formatDefineFlag(d));
+    defineFlags.push(formatDefineFlag(d, platform));
   }
   const defines = defineFlags.join(" ");
   // CubeIDE assembler template only injects the assembler tool's own defines
@@ -294,16 +383,37 @@ export function renderNinja(args: RenderArgs): string {
   for (let i = 0; i < includesAbs.length; i++) {
     const inc = includesAbs[i]!;
     if (inc !== "") {
-      incParts.push(`-I${ninjaShellArg(inc)}`);
+      incParts.push(`-I${ninjaShellArg(inc, platform)}`);
     }
   }
   const incFlags = incParts.join(" ");
+
+  const libPathParts: string[] = [];
+  const rawLibPaths = cfg.libraryPaths ?? [];
+  for (let i = 0; i < rawLibPaths.length; i++) {
+    const lp = rawLibPaths[i]!;
+    if (lp !== "") {
+      const resolvedLp = isAbsolute(lp) || lp.includes("${") ? lp : resolve(debugBuildDirAbs, lp);
+      libPathParts.push(`-L${ninjaShellArg(resolvedLp, platform)}`);
+    }
+  }
+  const libPathFlags = libPathParts.join(" ");
+
+  const libParts: string[] = [];
+  const rawLibs = cfg.libraries ?? [];
+  for (let i = 0; i < rawLibs.length; i++) {
+    const lib = rawLibs[i]!;
+    if (lib !== "") {
+      libParts.push(lib.startsWith("-l") ? ninjaShellArg(lib, platform) : `-l${ninjaShellArg(lib, platform)}`);
+    }
+  }
+  const userLibFlags = libParts.join(" ");
 
   const ldParts: string[] = [];
   for (let i = 0; i < cfg.otherLinkerFlags.length; i++) {
     const f = cfg.otherLinkerFlags[i]!;
     if (f !== "") {
-      ldParts.push(ninjaShellArg(f));
+      ldParts.push(ninjaShellArg(f, platform));
     }
   }
   const otherLd = ldParts.join(" ");
@@ -313,15 +423,22 @@ export function renderNinja(args: RenderArgs): string {
   const elfEsc = ninjaEscapePath(elf);
   const linkerEsc = ninjaEscapePath(linkerAbs);
 
+  const hasCxx = sources.length === 0 || sources.some((s) => s.kind === "cxx");
+  const cxxExtraFlags = joinNonEmpty([
+    dbg.noExceptions === true ? "-fno-exceptions" : "",
+    dbg.noRtti === false ? "" : "-fno-rtti",
+    "-fno-use-cxa-atexit",
+  ]);
+
   const cFlags = joinNonEmpty([
-    "-std=gnu11",
+    cStdFlag(dbg.cStandard),
     debugFlag,
     defines,
     "-c",
     incFlags,
     opt.flag,
     "-ffunction-sections -fdata-sections -Wall",
-    ANALYSIS_FLAGS,
+    analysisFlags,
     "--specs=nano.specs",
     mcuFlags,
   ]);
@@ -332,8 +449,10 @@ export function renderNinja(args: RenderArgs): string {
     "-c",
     incFlags,
     opt.flag,
-    "-ffunction-sections -fdata-sections -fno-rtti -fno-use-cxa-atexit -Wall",
-    ANALYSIS_FLAGS,
+    "-ffunction-sections -fdata-sections",
+    cxxExtraFlags,
+    "-Wall",
+    analysisFlags,
     "--specs=nano.specs",
     mcuFlags,
   ]);
@@ -350,18 +469,29 @@ export function renderNinja(args: RenderArgs): string {
     "-x assembler-with-cpp --specs=nano.specs",
     mcuFlags,
   ]);
+  const stdLibs = hasCxx ? "-lc -lm -lstdc++ -lsupc++" : "-lc -lm";
   const ldFlags = joinNonEmpty([
     mcuFlags,
-    `-T${ninjaShellArg(linkerAbs)}`,
+    `-T${ninjaShellArg(linkerAbs, platform)}`,
     "--specs=nosys.specs",
-    `-Wl,-Map=${ninjaShellArg(map)}`,
+    `-Wl,-Map=${ninjaShellArg(map, platform)}`,
     "-Wl,--gc-sections -static",
+    libPathFlags,
     otherLd,
-    "--specs=nano.specs -Wl,--start-group -lc -lm -lstdc++ -lsupc++ -Wl,--end-group",
+    "--specs=nano.specs -Wl,--start-group",
+    stdLibs,
+    userLibFlags,
+    "-Wl,--end-group",
   ]);
 
   const ccCmd = useCcache ? `ccache ${cc}` : cc;
   const cxxCmd = useCcache ? `ccache ${cxx}` : cxx;
+  // Never wrap link or asm with ccache: ccache only caches C/C++ TUs.
+  const linkTool = hasCxx ? cxx : cc;
+
+  const droppedNote = useCcache
+    ? `${DROPPED_ANALYSIS_FLAGS}, ${ANALYSIS_FLAGS} (ccache active)`
+    : DROPPED_ANALYSIS_FLAGS;
 
   const lines: string[] = [
     "# AUTO-GENERATED by stm32-ext todo3 (ninjaGen). Do not edit.",
@@ -371,34 +501,36 @@ export function renderNinja(args: RenderArgs): string {
     `# optimization: ${opt.note} -> ${opt.flag}`,
     `# includes resolved against Debug build dir: ${debugBuildDirAbs}`,
     `# linker script: ${linkerAbs}`,
-    `# dropped CubeIDE-only analysis flags (no codegen effect, stock GCC rejects): ${DROPPED_ANALYSIS_FLAGS}`,
+    `# dropped CubeIDE-only analysis flags (no codegen effect, stock GCC rejects): ${droppedNote}`,
     `# outputs: ${outDirAbs} (independent dir; existing Debug/ untouched)`,
     "ninja_required_version = 1.10",
     "",
     "rule cc",
-    `  command = ${ccCmd} $in ${cFlags} -MMD -MP -MF $depfile -MT $out -o $out`,
+    `  command = ${ccCmd} "$in" ${cFlags} -MMD -MP -MF "$depfile" -MT "$out" -o "$out"`,
     "  description = CC $in",
     "  depfile = $out.d",
     "  deps = gcc",
     "",
     "rule cxx",
-    `  command = ${cxxCmd} $in ${cxxFlags} -MMD -MP -MF $depfile -MT $out -o $out`,
+    `  command = ${cxxCmd} "$in" ${cxxFlags} -MMD -MP -MF "$depfile" -MT "$out" -o "$out"`,
     "  description = CXX $in",
     "  depfile = $out.d",
     "  deps = gcc",
     "",
     "rule asm",
-    `  command = ${ccCmd} ${asmFlags} -MMD -MP -MF $depfile -MT $out -o $out $in`,
+    `  command = ${cc} ${asmFlags} -MMD -MP -MF "$depfile" -MT "$out" -o "$out" "$in"`,
     "  description = ASM $in",
     "  depfile = $out.d",
     "  deps = gcc",
     "",
     "rule link",
-    `  command = ${cxxCmd} -o $out $in ${ldFlags}`,
+    `  command = ${linkTool} -o "$out" @$out.rsp ${ldFlags}`,
+    "  rspfile = $out.rsp",
+    "  rspfile_content = $in",
     "  description = LINK $out",
     "",
     "rule size",
-    `  command = ${prefix}size -B $in`,
+    `  command = ${prefix}size -B "$in"`,
     "  description = SIZE $in",
     "",
   ];
@@ -422,6 +554,63 @@ export function renderNinja(args: RenderArgs): string {
   return lines.join("\n");
 }
 
+export interface CompileCommandEntry {
+  readonly directory: string;
+  readonly file: string;
+  readonly arguments: readonly string[];
+}
+
+/** Generate compile_commands.json text for clangd / IntelliSense (omits ccache wrapper). */
+export function renderCompileCommands(args: RenderArgs): string {
+  const { cfg, outDirAbs, sources, includesAbs } = args;
+  const prefix = cfg.toolchainPrefix !== "" ? cfg.toolchainPrefix : "arm-none-eabi-";
+  const cc = `${prefix}gcc`;
+  const cxx = `${prefix}g++`;
+  const dbg = debugConfigOf(cfg);
+  const opt = optimizationFlag(dbg.optimizationRaw);
+  const debugFlag = dbg.debugLevel !== "" ? `-${dbg.debugLevel}` : "-g3";
+  const defines = cfg.defines.filter((d) => d !== "").map((d) => `-D${d}`);
+  const incArgs = includesAbs.filter((inc) => inc !== "").map((inc) => `-I${inc}`);
+  const sorted = sources.length > 1
+    ? [...sources].sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+    : sources;
+
+  const entries: CompileCommandEntry[] = [];
+  for (const s of sorted) {
+    if (s.kind === "asm") {
+      continue;
+    }
+    const objPath = `${outDirAbs}/${objOf(s.relPath)}`;
+    const isCxx = s.kind === "cxx";
+    const argv: string[] = [
+      isCxx ? cxx : cc,
+      isCxx ? cxxStdFlag(dbg.cppStandard) : cStdFlag(dbg.cStandard),
+      debugFlag,
+      ...defines,
+      "-c",
+      ...incArgs,
+      opt.flag,
+      "-ffunction-sections",
+      "-fdata-sections",
+      ...(isCxx
+        ? [
+            ...(dbg.noExceptions === true ? ["-fno-exceptions"] : []),
+            ...(dbg.noRtti === false ? [] : ["-fno-rtti"]),
+            "-fno-use-cxa-atexit",
+          ]
+        : []),
+      "-Wall",
+      "--specs=nano.specs",
+      ...cfg.mcuFlags.argv,
+      "-o",
+      objPath,
+      s.absPath,
+    ];
+    entries.push({ directory: outDirAbs, file: s.absPath, arguments: argv });
+  }
+  return `${JSON.stringify(entries, undefined, 2)}\n`;
+}
+
 /** Resolve verbatim relative -I entries against the Debug build dir (CubeIDE semantics). */
 export function resolveIncludes(includes: readonly string[], debugBuildDirAbs: string): string[] {
   return includes.map((inc) => (isAbsolute(inc) || inc.includes("${") ? inc : resolve(debugBuildDirAbs, inc)));
@@ -434,7 +623,7 @@ export function debugBuildDirOf(cfg: ProjectConfig, projectRoot: string): string
   if (resolved !== "" && isAbsolute(resolved) && !resolved.includes("${")) {
     return resolved;
   }
-  return join(projectRoot, "Debug");
+  return join(projectRoot, dbg?.name || "Debug");
 }
 
 /** Absolute linker script: prefer parsed linkerScriptResolved when absolute. */

@@ -78,4 +78,34 @@ describe("multi-project discovery (hermetic temp fixture)", () => {
     expect(parseProjectPanelMessage({ kind: "refresh" })).toBe("refresh");
     expect(parseProjectPanelMessage({ kind: "nope" })).toBeNull();
   });
+
+  it("discovers nested projects up to maxDepth (default 3), skips SKIP_DIRS, and sorts naturally case-insensitively", () => {
+    const root = mkdtempSync(join(tmpdir(), "stm32ext-discover-depth-"));
+    try {
+      // Depth 1, 2, 3 projects (with numeric & case variations)
+      for (const rel of [
+        "unit_10",
+        "Unit_2",
+        "fw/sub/alpha",
+        "fw/Beta",
+        // Depth 4: beyond default maxDepth=3 -> must not be discovered
+        "a/b/c/too_deep",
+        // Inside SKIP_DIRS -> must not be discovered
+        "node_modules/ignored_pkg",
+        "build-ext/ignored_build",
+        // Nested inside a discovered project -> must not descend into unit_10
+        "unit_10/nested_inner",
+      ]) {
+        mkdirSync(join(root, rel), { recursive: true });
+        writeFileSync(join(root, rel, ".cproject"), "");
+      }
+      const found = discoverProjects(root);
+      expect(found.map((p) => p.name)).toEqual(["alpha", "Beta", "Unit_2", "unit_10"]);
+      // Explicit higher maxDepth reaches depth 4
+      const deeper = discoverProjects(root, 4);
+      expect(deeper.map((p) => p.name)).toContain("too_deep");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

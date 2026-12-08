@@ -1,8 +1,8 @@
 // Build orchestration backend (todo3): run ninja, parse GCC diagnostics.
 // VSCode-free so vitest can exercise it; extension.ts wires it to GUI.
 
-import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, extname, join, resolve } from "node:path";
 
@@ -24,11 +24,16 @@ export interface GccDiagnostic {
 //      /abs/Core/Src/code.cpp:123:10: fatal error: missing.h: No such file or directory
 //      /abs/Core/Src/code.cpp:42: warning: #warning "deprecated"
 //      /abs/Core/Src/code.cpp:123:5: note: suggested alternative
-// Continuation lines (e.g. " | ...", "In file included from...") are skipped.
+// Linker diagnostics:
+//      /abs/Core/Src/main.c:88: undefined reference to `foo'
+//      /abs/Core/Src/main.c:88:(.text.main+0x10): undefined reference to `foo'
+//      arm-none-eabi-ld: region `FLASH' overflowed by 312 bytes
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 const DIAG_RE = /^(.+?):(\d+)(?::(\d+))?:\s+(fatal error|internal compiler error|error|warning|note):\s+(.*)$/i;
+const LD_LOC_DIAG_RE = /^(.+?):(\d+):(?:\([^)]+\):)?\s+((?:undefined reference to|multiple definition of)\s+.*)$/i;
+const LD_OVERFLOW_RE = /^(?:.*ld(?:\.exe)?:\s+)?(.*region\s+[`'][^'`]+['`]\s+overflowed by .*)$/i;
 
-/** Parse GCC-format diagnostics from combined ninja output. Pure. */
+/** Parse GCC/as/ld-format diagnostics from combined ninja output. Pure. */
 export function parseGccDiagnostics(output: string): GccDiagnostic[] {
   const out: GccDiagnostic[] = [];
   const len = output.length;
@@ -50,40 +55,66 @@ export function parseGccDiagnostics(output: string): GccDiagnostic[] {
       line = line.replace(ANSI_RE, "");
     }
     // Fast pre-filter: skip >98% of non-diagnostic lines before running regex.
-    if (
-      line.indexOf("error:") === -1 &&
-      line.indexOf("warning:") === -1 &&
-      line.indexOf("note:") === -1 &&
-      line.indexOf("Error:") === -1 &&
-      line.indexOf("Warning:") === -1
-    ) {
-      continue;
-    }
-    const m = DIAG_RE.exec(line);
-    if (m === null) {
-      continue;
-    }
-    const rawKind = m[4]!.toLowerCase();
-    let kind: DiagnosticKind;
-    let message = m[5] ?? "";
-    if (rawKind === "warning") {
-      kind = "warning";
-    } else if (rawKind === "note") {
-      kind = "note";
-    } else {
-      kind = "error";
-      if (rawKind === "fatal error" || rawKind === "internal compiler error") {
-        message = `${rawKind}: ${message}`;
+    const hasGccTag =
+      line.indexOf("error:") !== -1 ||
+      line.indexOf("warning:") !== -1 ||
+      line.indexOf("note:") !== -1 ||
+      line.indexOf("Error:") !== -1 ||
+      line.indexOf("Warning:") !== -1;
+    if (hasGccTag) {
+      const m = DIAG_RE.exec(line);
+      if (m !== null) {
+        const rawKind = m[4]!.toLowerCase();
+        let kind: DiagnosticKind;
+        let message = m[5] ?? "";
+        if (rawKind === "warning") {
+          kind = "warning";
+        } else if (rawKind === "note") {
+          kind = "note";
+        } else {
+          kind = "error";
+          if (rawKind === "fatal error" || rawKind === "internal compiler error") {
+            message = `${rawKind}: ${message}`;
+          }
+        }
+        out.push({
+          file: m[1] ?? "",
+          line: Number(m[2] ?? "1"),
+          col: m[3] !== undefined ? Number(m[3]) : 1,
+          kind,
+          message,
+          raw: line,
+        });
+        continue;
       }
     }
-    out.push({
-      file: m[1] ?? "",
-      line: Number(m[2] ?? "1"),
-      col: m[3] !== undefined ? Number(m[3]) : 1,
-      kind,
-      message,
-      raw: line,
-    });
+    if (line.indexOf("undefined reference") !== -1 || line.indexOf("multiple definition") !== -1) {
+      const lm = LD_LOC_DIAG_RE.exec(line);
+      if (lm !== null) {
+        out.push({
+          file: lm[1] ?? "",
+          line: Number(lm[2] ?? "1"),
+          col: 1,
+          kind: "error",
+          message: lm[3] ?? "",
+          raw: line,
+        });
+        continue;
+      }
+    }
+    if (line.indexOf("overflowed by") !== -1) {
+      const om = LD_OVERFLOW_RE.exec(line);
+      if (om !== null) {
+        out.push({
+          file: "",
+          line: 1,
+          col: 1,
+          kind: "error",
+          message: om[1] ?? line.trim(),
+          raw: line,
+        });
+      }
+    }
   }
   return out;
 }
@@ -135,6 +166,8 @@ export interface NinjaRunOptions {
   readonly extraArgs?: readonly string[];
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
+  /** Optional cancellation signal; kills ninja and its compiler process tree. */
+  readonly signal?: AbortSignal;
   /** Streamed progress callback (each new [done/total] marker). */
   readonly onProgress?: (progress: NinjaProgress, action: string) => void;
 }
@@ -170,19 +203,77 @@ export function parseNinjaAction(chunk: string): { progress: NinjaProgress; acti
   return { progress, action: "" };
 }
 
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) {
+    return;
+  }
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
+    } catch {
+      child.kill("SIGKILL");
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
+  }
+  const escalate = setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // already exited
+    }
+  }, 500);
+  if (escalate.unref) {
+    escalate.unref();
+  }
+}
+
 function runExec(
   bin: string,
   args: readonly string[],
-  opts: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv; onProgress?: ((progress: NinjaProgress, action: string) => void) | undefined },
+  opts: {
+    cwd: string;
+    timeoutMs: number;
+    env: NodeJS.ProcessEnv;
+    signal?: AbortSignal | undefined;
+    onProgress?: ((progress: NinjaProgress, action: string) => void) | undefined;
+  },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (opts.signal?.aborted) {
+    return Promise.resolve({ exitCode: 130, stdout: "", stderr: "build cancelled\n" });
+  }
   return new Promise((resolve) => {
-    const child = spawn(bin, [...args], { cwd: opts.cwd, env: opts.env });
+    const child = spawn(bin, [...args], {
+      cwd: opts.cwd,
+      env: opts.env,
+      detached: process.platform !== "win32",
+    });
     let stdout = "";
     let stderr = "";
+    let stdoutLineBuf = "";
     let killed = false;
+    let cancelled = false;
+    const onAbort = (): void => {
+      cancelled = true;
+      killProcessTree(child);
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
     const timer = setTimeout(() => {
       killed = true;
-      child.kill("SIGKILL");
+      killProcessTree(child);
     }, opts.timeoutMs);
     if (timer.unref) {
       timer.unref();
@@ -193,9 +284,17 @@ function runExec(
       if (stdout.length > 64 * 1024 * 1024) {
         stdout = stdout.slice(-32 * 1024 * 1024);
       }
-      const parsed = parseNinjaAction(text);
-      if (parsed !== undefined) {
-        opts.onProgress?.(parsed.progress, parsed.action);
+      if (opts.onProgress !== undefined) {
+        stdoutLineBuf += text;
+        const lastNl = stdoutLineBuf.lastIndexOf("\n");
+        if (lastNl !== -1) {
+          const complete = stdoutLineBuf.slice(0, lastNl);
+          stdoutLineBuf = stdoutLineBuf.slice(lastNl + 1);
+          const parsed = parseNinjaAction(complete);
+          if (parsed !== undefined) {
+            opts.onProgress(parsed.progress, parsed.action);
+          }
+        }
       }
     });
     child.stderr.on("data", (d: Buffer) => {
@@ -205,13 +304,21 @@ function runExec(
         stderr = stderr.slice(-32 * 1024 * 1024);
       }
     });
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve({ exitCode: 127, stdout, stderr: `${stderr}\nspawn ${bin} failed (not installed?)` });
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      cleanup();
+      const hint = err.code === "ENOENT" ? " (not installed?)" : "";
+      const detail = err.code !== undefined ? `${err.code}: ${err.message}` : err.message;
+      resolve({ exitCode: 127, stdout, stderr: `${stderr}\nspawn ${bin} failed${hint}: ${detail}` });
     });
     child.on("close", (code: number | null) => {
-      clearTimeout(timer);
-      resolve({ exitCode: killed ? 124 : (code ?? 1), stdout, stderr });
+      cleanup();
+      if (opts.onProgress !== undefined && stdoutLineBuf.trim().length > 0) {
+        const parsed = parseNinjaAction(stdoutLineBuf);
+        if (parsed !== undefined) {
+          opts.onProgress(parsed.progress, parsed.action);
+        }
+      }
+      resolve({ exitCode: cancelled ? 130 : killed ? 124 : (code ?? 1), stdout, stderr });
     });
   });
 }
@@ -231,6 +338,7 @@ export async function runNinja(opts: NinjaRunOptions): Promise<NinjaRunResult> {
     cwd: buildDir,
     timeoutMs: opts.timeoutMs ?? 20 * 60 * 1000,
     env: opts.env ?? process.env,
+    signal: opts.signal,
     onProgress: opts.onProgress,
   });
   const combined = `${res.stdout}\n${res.stderr}`;
@@ -293,7 +401,12 @@ export function describeBuildFailure(result: {
   const found = errScan.cause ?? findCauseLine(result.stdout).cause;
   if (found !== undefined) {
     if (/not installed\?/.test(found)) {
-      return `${found}\nPATH に見つかりません。VS Code をターミナル以外から起動した場合は ~/.local/bin が PATH に含まれません。code /usr/bin/code で起動し直してください。`;
+      const hint = process.platform === "win32"
+        ? "PATH に見つかりません。ツールをインストールし、PATH に追加したあと VS Code を再起動してください。"
+        : process.platform === "darwin"
+          ? "PATH に見つかりません。Homebrew (/opt/homebrew/bin) 等にインストールし、VS Code を再起動してください。"
+          : "PATH に見つかりません。VS Code をターミナル以外から起動した場合は ~/.local/bin が PATH に含まれません。code /usr/bin/code で起動し直してください。";
+      return `${found}\n${hint}`;
     }
     return found;
   }
@@ -305,7 +418,9 @@ export function describeBuildFailure(result: {
 }
 
 /** Directories a desktop session commonly omits from PATH. */
-const EXTRA_TOOL_DIRS = [join(homedir(), ".local", "bin")] as const;
+const EXTRA_TOOL_DIRS: readonly string[] = process.platform === "darwin"
+  ? [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+  : [join(homedir(), ".local", "bin")];
 
 // The setup venv's bin directory is searched too, so a `ninja` installed by
 // first-run setup is found by the same resolveTool call the build uses. It is
@@ -319,36 +434,43 @@ export interface ToolResolution {
   readonly searched: readonly string[];
 }
 
+function getEnvPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  if (env["PATH"] !== undefined) {
+    return env["PATH"];
+  }
+  if (platform === "win32") {
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === "path" && v !== undefined) {
+        return v;
+      }
+    }
+  }
+  return "";
+}
+
 /**
  * Locate an executable, looking past a PATH that a GUI session may have
  * truncated. `ninja` and `pyocd` both land in ~/.local/bin, which is absent
  * from /etc/environment, so a desktop-launched VS Code cannot spawn them.
  *
- * On Windows the binary is `ninja.exe`, `arm-none-eabi-gcc.exe`, `python.exe`.
- * Stat'ing the bare name therefore never matches, which made the first-run
- * preflight report a tool as missing on a machine that has it installed —
- * and, because the flag is only cleared once the environment is complete,
- * the notice would reappear on every single launch with no way out. The
- * `.exe` form is tried as well, behind the same injection point the tests
- * already use, so POSIX behaviour is provably unchanged.
+ * On Windows the binary is `ninja.exe`, `arm-none-eabi-gcc.exe`, `python.exe`
+ * (or `.cmd`/`.bat` shims). On POSIX, executable permission (`X_OK`) is
+ * verified so non-executable stray files are skipped.
  */
 export function resolveTool(
   name: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-  // Injected so a test can prove the extra directory is searched without
-  // depending on what this machine happens to have in ~/.local/bin. Asserting
-  // "ninja is found" only passes on a machine that has ninja — which is how a
-  // green suite hid the regression it was written to catch.
   extraDirs: readonly string[] = EXTRA_TOOL_DIRS,
 ): ToolResolution {
   const searched: string[] = [];
-  if (name.includes("/")) {
+  if (name.includes("/") || name.includes("\\")) {
     searched.push(name);
-    return { path: name, searched, found: isExecutableFile(name) };
+    return { path: name, searched, found: isExecutableFile(name, platform) };
   }
+  const pathSep = platform === "win32" ? ";" : delimiter;
   const dirs = [
-    ...(env["PATH"] ?? "").split(delimiter),
+    ...getEnvPath(env, platform).split(pathSep),
     ...extraDirs,
     // Only when the caller did not pass its own list, so a test that injects
     // directories still sees exactly the directories it asked for.
@@ -356,7 +478,7 @@ export function resolveTool(
   ];
   // A name that already carries an extension is not given another one.
   const candidates = extname(name) === ""
-    ? (platform === "win32" ? [name, `${name}.exe`] : [name])
+    ? (platform === "win32" ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`] : [name])
     : [name];
   for (const dir of dirs) {
     if (dir === "") {
@@ -365,7 +487,7 @@ export function resolveTool(
     for (const candidate of candidates) {
       const full = join(dir, candidate);
       searched.push(full);
-      if (isExecutableFile(full)) {
+      if (isExecutableFile(full, platform)) {
         return { path: full, searched, found: true };
       }
     }
@@ -373,9 +495,15 @@ export function resolveTool(
   return { path: name, searched, found: false };
 }
 
-function isExecutableFile(path: string): boolean {
+function isExecutableFile(path: string, platform: NodeJS.Platform): boolean {
   try {
-    return statSync(path).isFile();
+    if (!statSync(path).isFile()) {
+      return false;
+    }
+    if (platform !== "win32") {
+      accessSync(path, constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }

@@ -258,6 +258,55 @@ export function expandWatchNames(res: ElfResolution, names: readonly string[]): 
 }
 
 /**
+ * Struct-aware watchlist removal: removes both matching group entries and any
+ * expanded leaves underneath `toRemove`. If `toRemove` targets a child leaf of
+ * a group entry stored in `current`, expands that group to its remaining sibling
+ * leaves minus the removed target(s). Order-preserving and deduplicated.
+ */
+export function removeWatchedNames(
+  current: readonly string[],
+  res: ElfResolution,
+  toRemove: readonly string[],
+): string[] {
+  const targets = toRemove.map((t) => t.trim()).filter((t) => t !== "");
+  if (targets.length === 0) {
+    return [...current];
+  }
+  const isRemoved = (name: string): boolean => targets.some((t) => isUnder(name, t));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (name: string): void => {
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  };
+  for (const item of current) {
+    const entry = item.trim();
+    if (entry === "") {
+      continue;
+    }
+    if (isRemoved(entry)) {
+      continue;
+    }
+    const removesChild = targets.some((t) => t !== entry && isUnder(t, entry));
+    if (removesChild) {
+      const expanded = filterWatchedSymbols(res, [entry]).symbols;
+      if (expanded.length > 0) {
+        for (const sym of expanded) {
+          if (!isRemoved(sym.name)) {
+            pushUnique(sym.name);
+          }
+        }
+        continue;
+      }
+    }
+    pushUnique(entry);
+  }
+  return out;
+}
+
+/**
  * Japanese, actionable summary of a sidecar USB failure. The raw line is
  * kept verbatim in the text: the underlying cause of Errno 110 is still
  * unknown, so hiding the original string would only make it harder to chase.
@@ -333,7 +382,7 @@ export function readNewSamples(csv: string, fromLine: number): { samples: LiveSa
               const address = csv.slice(c1 + 1, c2);
               const name = csv.slice(c2 + 1, c3);
               const value = csv.slice(c3 + 1, end);
-              if (timestamp && address && name) {
+              if (timestamp && address && name && value && !(timestamp === "timestamp" && address === "address")) {
                 samples.push({ timestamp, address, name, value });
               }
             }
@@ -380,7 +429,6 @@ export function parseNewSampleLines(
       }
     }
     if (nonEmpty) {
-      dataLines += 1;
       const c1 = chunk.indexOf(",", pos);
       if (c1 > pos && c1 < end) {
         const c2 = chunk.indexOf(",", c1 + 1);
@@ -393,13 +441,21 @@ export function parseNewSampleLines(
               const address = chunk.slice(c1 + 1, c2);
               const name = chunk.slice(c2 + 1, c3);
               const value = chunk.slice(c3 + 1, end);
-              if (timestamp && address && name) {
+              if (timestamp === "timestamp" && address === "address" && name === "name" && value === "value") {
+                pos = nl + 1;
+                continue;
+              }
+              dataLines += 1;
+              if (timestamp && address && name && value) {
                 samples.push({ timestamp, address, name, value });
               }
+              pos = nl + 1;
+              continue;
             }
           }
         }
       }
+      dataLines += 1;
     }
     pos = nl + 1;
   }

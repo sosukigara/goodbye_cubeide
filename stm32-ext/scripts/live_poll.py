@@ -58,11 +58,12 @@ stdin write channel (live_write.py): JSON requests fenced inside the resolved De
 issued by the host only after a modal confirmation, and re-checked here before the bus is touched.
 """
 import argparse
-import csv
 import json
 import os
 import queue
+import signal
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,12 +85,11 @@ EXIT_NO_WATCH = 6      # nothing pollable in the resolution file
 # Cortex-M target (see the docstring). Every read in this file is a multiple of these 4 bytes.
 AP_TRANSFER_BYTES = 4
 
-# Widest member this sidecar will poll. A value that needs more transfers than this cannot be
-# made consistent by a second read, so the honest answer is to name it and leave it out.
-MAX_MEMBER_SIZE = 16
+# Widest member this sidecar will poll (covers char[64] struct fields and arrays).
+MAX_MEMBER_SIZE = 64
 
-# read_memory_block32 is used only for 4-byte-aligned 4-byte leaves, and only while the whole
-# window still fits in one transfer batch.
+# read_memory_block32 coalesces contiguous leaves of any width (slicing sub-word and
+# multi-word members in Python) while the whole window fits in one transfer batch.
 MAX_BLOCK_SPAN = 4096
 
 # Max gap (bytes) between consecutive watched leaves to still coalesce into a single
@@ -98,10 +98,12 @@ MAX_BLOCK_SPAN = 4096
 # cheaper as two separate transactions than reading unused padding words.
 MAX_BLOCK_GAP = 32
 
-# Attach retry. Bounded, so a wedged ST-LINK surfaces as an error instead of an endless wait.
+# Attach retry and runtime reconnect limits.
 ATTACH_RETRIES = 3
 ATTACH_BACKOFF_S = 1.0
 ATTACH_BACKOFF_MAX_S = 8.0
+MAX_RECONNECTS = 3
+WRITE_QUEUE_MAXSIZE = 64
 
 USB_ERROR_HINT = (
     "the ST-LINK did not answer on the USB bus. Nothing was written to the target. "
@@ -131,8 +133,10 @@ def ensure_pyocd():
     import.
     """
     import subprocess
-    import tempfile
-    venv_dir = os.path.join(tempfile.gettempdir(), "stm32ext-pyocd-venv")
+    cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache")
+    venv_dir = os.path.join(cache_home, "stm32ext", "pyocd-venv")
+    os.makedirs(os.path.dirname(venv_dir), mode=0o700, exist_ok=True)
     venv_python = os.path.join(venv_dir, "bin", "python")
     detail = "no install was attempted"
     cmd = [sys.executable, "-m", "pip", "install", "pyocd"]
@@ -422,7 +426,7 @@ class PyocdProbe:
             # undetected probe became an invisible hang.
             found = None
             self._probe_enum_error = e
-            err(f"live_poll: probe 列挙に失敗しました ({e}); "
+            err(f"probe 列挙に失敗しました ({e}); "
                 f"セッション試行へ進みます")
         if found is not None and not found:
             raise RuntimeError(
@@ -453,10 +457,8 @@ class PyocdProbe:
 
     def read_block(self, base_addr, word_count):
         """One USB transaction for a contiguous word range (10x fewer
-        round-trips than per-symbol reads: the 50Hz CPU fix).
-
-        32-bit words only, no per-leaf width: callers must restrict this to 4-byte-aligned
-        4-byte members (D5)."""
+        round-trips than per-symbol reads). Callers slice per-leaf bytes out
+        of the returned 32-bit words."""
         return self._target.read_memory_block32(base_addr, word_count)
 
     def close(self):
@@ -501,9 +503,9 @@ def normalize_watch(entries, context="resolution file"):
             skipped.append((name or "<unnamed>",
                             f"{context}: unreadable address {e.get('address')!r}"))
             continue
-        if "," in name or "\n" in name or "\r" in name:
-            skipped.append((name, f"{context}: name contains a comma or newline, which "
-                                  f"would give the row more than 4 CSV fields"))
+        if "," in name or "\n" in name or "\r" in name or '"' in name:
+            skipped.append((name, f"{context}: name contains a comma, quote, or newline, which "
+                                  f"would break the 4-field CSV row"))
             continue
         size = member_size(e.get("size"))
         if size is None:
@@ -626,9 +628,26 @@ def default_stamp():
     return f"{_stamp_cache_prefix}.{int((now - sec) * 1000):03d}"
 
 
+def _prev_csv_path(out_path):
+    text = str(out_path)
+    if text.endswith(".csv"):
+        return f"{text[:-4]}.prev.csv"
+    return f"{text}.prev"
+
+
+def _slice_from_words(words, word_off, head_bits, need_words, mask):
+    if need_words == 1:
+        return ((int(words[word_off]) & 0xFFFFFFFF) >> head_bits) & mask
+    raw = 0
+    for i in range(need_words):
+        raw |= (int(words[word_off + i]) & 0xFFFFFFFF) << (32 * i)
+    return (raw >> head_bits) & mask
+
+
 def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=None,
               stamp=None, write_queue=None, emit_write=None,
-              open_stream=None):
+              open_stream=None, stop_event=None, append=False,
+              on_healthy_tick=None):
     """Run the poll loop. Returns (tracker, guard). Test-injectable clock."""
     clock = clock or time.monotonic
     sleeper = sleeper or time.sleep
@@ -669,7 +688,16 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
     block_groups = [g for g in groups if len(g["members"]) > 1 and hasattr(probe, "read_block")]
     block_specs = [(g["base"], (g["end"] - g["base"]) // AP_TRANSFER_BYTES) for g in block_groups]
     group_idx_of = {}
+    reread_specs = [None] * len(block_groups)
+    reread_off_of = {}
     for gi, g in enumerate(block_groups):
+        non_atomic = [w for w in g["members"] if not w["atomic"]]
+        if non_atomic:
+            na_base = min(w["base"] for w in non_atomic)
+            na_end = max(w["base"] + len(w["steps"]) * AP_TRANSFER_BYTES for w in non_atomic)
+            reread_specs[gi] = (na_base, (na_end - na_base) // AP_TRANSFER_BYTES)
+            for w in non_atomic:
+                reread_off_of[id(w)] = (w["base"] - na_base) // AP_TRANSFER_BYTES
         for w in g["members"]:
             group_idx_of[id(w)] = (gi, (w["base"] - g["base"]) // AP_TRANSFER_BYTES)
     individual = len(watch) - len(group_idx_of)
@@ -686,39 +714,55 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
               f"(no group worth a block), {reread} re-read for tears")
 
     # Precompile flat per-leaf tuples to eliminate dict lookups & format overhead in hot loop.
-    # Tuple layout: (group_idx, word_off, head_bits, need_words, size, mask, hex_w, atomic, addr, row_prefix)
+    # Tuple layout: (group_idx, word_off, reread_off, head_bits, need_words, size, mask, hex_w, atomic, addr, row_prefix)
     compiled = []
     for w in watch:
         gi_off = group_idx_of.get(id(w))
         gi = gi_off[0] if gi_off is not None else -1
         word_off = gi_off[1] if gi_off is not None else 0
+        rr_off = reread_off_of.get(id(w), -1)
         size = w["size"]
         head = w["head"]
         need_words = len(w["steps"])
         mask = (1 << (size * 8)) - 1
         row_prefix = f",{w['address']},{w['name']},0x"
-        compiled.append((gi, word_off, head * 8, need_words, size, mask, size * 2,
+        compiled.append((gi, word_off, rr_off, head * 8, need_words, size, mask, size * 2,
                          w["atomic"], w["addr"], row_prefix))
 
     header_line = ",".join(CSV_HEADER) + "\n"
     n_blocks = len(block_specs)
     block_words = [None] * n_blocks
+    reread_words = [None] * n_blocks
+    block_err_logged = [False] * n_blocks
     read_block_fn = getattr(probe, "read_block", None)
     drain_emit = emit_write or (lambda _r: None)
     guard_accept = guard.accept
     guard_check = guard.check
     read_mem = read_member
 
-    f = open_stream(out_path, "w", newline="", encoding="utf-8")
+    use_append = False
+    if append:
+        if open_stream is open:
+            try:
+                use_append = os.path.exists(out_path) and os.path.getsize(out_path) > 0
+            except OSError:
+                use_append = False
+        else:
+            use_append = True
+
+    f = open_stream(out_path, "a" if use_append else "w", newline="", encoding="utf-8")
     try:
         # lineterminator="\n": acceptance is `head -1 | grep -x timestamp,...`
-        f.write(header_line)
+        if not use_append:
+            f.write(header_line)
         rows_in_file = 0
         max_rows = csv_rotation_limit(hz, len(watch))
         # The host tails this file: the header has to be visible before the first tick.
         f.flush()
         next_tick = clock() + period
         while clock() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                break
             tick_start = clock()
             if write_queue is not None:
                 # Writes run here, not on the stdin thread, so every access to
@@ -730,32 +774,47 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
                 b_base, b_words = block_specs[gi]
                 try:
                     block_words[gi] = read_block_fn(b_base, b_words)
+                    block_err_logged[gi] = False
                 except Exception as e:  # noqa: BLE001 - keep polling individually
-                    err(f"block read failed at 0x{b_base:08x} ({e}); "
-                        f"falling back to individual reads for that group")
+                    if not block_err_logged[gi]:
+                        err(f"block read failed at 0x{b_base:08x} ({e}); "
+                            f"falling back to individual reads for that group")
+                        block_err_logged[gi] = True
                     block_words[gi] = None
+            # Coalesced tear-guard re-read: one block transfer per group with wide leaves
+            # instead of per-leaf individual read32 calls.
+            for gi in range(n_blocks):
+                rr_spec = reread_specs[gi]
+                if rr_spec is not None and block_words[gi] is not None:
+                    rb_base, rb_words = rr_spec
+                    try:
+                        reread_words[gi] = read_block_fn(rb_base, rb_words)
+                    except Exception:  # noqa: BLE001 - fall back to per-leaf read_mem
+                        reread_words[gi] = None
+                else:
+                    reread_words[gi] = None
             tick_ts = None if custom_stamp else stamp_fn()
             lines = []
             append_line = lines.append
-            for (gi, word_off, head_bits, need_words, size, mask, hex_w,
+            for (gi, word_off, rr_off, head_bits, need_words, size, mask, hex_w,
                  atomic, addr, row_prefix) in compiled:
                 words = block_words[gi] if gi >= 0 else None
                 if words is not None:
-                    if need_words == 1:
-                        value = ((int(words[word_off]) & 0xFFFFFFFF) >> head_bits) & mask
-                    else:
-                        raw = 0
-                        for i in range(need_words):
-                            raw |= (int(words[word_off + i]) & 0xFFFFFFFF) << (32 * i)
-                        value = (raw >> head_bits) & mask
+                    value = _slice_from_words(words, word_off, head_bits, need_words, mask)
                 else:
                     value = read_mem(probe, addr, size)
                 if atomic:
                     # One covering word: the value cannot be half-updated, so a second
                     # read would prove nothing and double the bus traffic.
                     guard_accept()
-                elif not guard_check(value, read_mem(probe, addr, size)):
-                    continue  # the firmware changed it mid-read: dropped and counted
+                else:
+                    rr_words = reread_words[gi] if (gi >= 0 and rr_off >= 0) else None
+                    if rr_words is not None:
+                        second = _slice_from_words(rr_words, rr_off, head_bits, need_words, mask)
+                    else:
+                        second = read_mem(probe, addr, size)
+                    if not guard_check(value, second):
+                        continue  # the firmware changed it mid-read: dropped and counted
                 ts = stamp_fn() if custom_stamp else tick_ts
                 append_line(f"{ts}{row_prefix}{value:0{hex_w}x}\n")
             if lines:
@@ -763,8 +822,16 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
                 rows_in_file += len(lines)
             if rows_in_file >= max_rows:
                 f.flush()
-                f.seek(0)
-                f.truncate()
+                if open_stream is open:
+                    f.close()
+                    try:
+                        os.replace(out_path, _prev_csv_path(out_path))
+                    except OSError:
+                        pass
+                    f = open_stream(out_path, "w", newline="", encoding="utf-8")
+                else:
+                    f.seek(0)
+                    f.truncate()
                 f.write(header_line)
                 print(f"live_poll: CSV rotated at {rows_in_file} rows "
                       f"({len(watch)} leaves @ {hz}Hz; limit {max_rows})")
@@ -776,13 +843,18 @@ def poll_loop(probe, watch, out_path, hz=10, seconds=300, clock=None, sleeper=No
             elapsed = now - tick_start
             # A tick counts as collected iff the full scan fit in its slot;
             # overruns still logged rows but count as drops for the G12 budget.
-            tracker.tick(got=elapsed < period)
-            if elapsed < period:
-                # Phase-locked deadline scheduling prevents cumulative OS sleep-overshoot drift.
+            got_tick = elapsed < period
+            tracker.tick(got=got_tick)
+            if got_tick and on_healthy_tick is not None:
+                on_healthy_tick()
+            if got_tick:
+                # Phase-locked deadline scheduling; clamp on OS stall to prevent burst windup.
                 wait = next_tick - now
                 if wait > 0:
                     sleeper(wait)
-                next_tick += period
+                    next_tick += period
+                else:
+                    next_tick = now + period
             else:
                 next_tick = now + period
     finally:
@@ -823,11 +895,21 @@ def main(argv=None):
         err(f"cannot read resolution file {args.resolution!r}: {e} "
             f"(build first so elf_resolve.py writes it)")
         return EXIT_NO_WATCH
-    write_queue = queue.Queue()
-    live_write.start_stdin_reader(write_queue)
+    stop_event = threading.Event()
+    write_queue = queue.Queue(maxsize=WRITE_QUEUE_MAXSIZE)
+    live_write.start_stdin_reader(write_queue, on_eof=stop_event.set)
 
     def emit_write(result):
         print(live_write.RESULT_PREFIX + json.dumps(result), flush=True)
+
+    def drain_disconnected():
+        while True:
+            try:
+                raw = write_queue.get_nowait()
+            except queue.Empty:
+                return
+            req_id = raw.get("id", "") if isinstance(raw, dict) else ""
+            emit_write({"id": req_id, "ok": False, "error": "transport disconnected"})
 
     print("write channel: stdin JSON -> any resolved symbol "
           "(extent travels with each request)")
@@ -842,8 +924,15 @@ def main(argv=None):
     extra_watch, extra_skipped = normalize_watch(extra_entries, context="--extra")
     skipped.extend(extra_skipped)
     report_skipped(skipped)
-    watch.extend(extra_watch)
+    seen_watch = {(w["name"], w["addr"]) for w in watch}
+    deduped_extras = []
     for w in extra_watch:
+        key = (w["name"], w["addr"])
+        if key not in seen_watch:
+            seen_watch.add(key)
+            deduped_extras.append(w)
+    watch.extend(deduped_extras)
+    for w in deduped_extras:
         print(f"live_poll: extra watch {w['name']} @ {w['address']} ({w['size']} bytes)")
     if not watch:
         err(f"nothing pollable: all {len(skipped)} requested symbol(s) were rejected; "
@@ -864,28 +953,63 @@ def main(argv=None):
         if getattr(probe, "resumed", False):
             print("live_poll: target was halted (e.g. post-flash); resumed for live reads")
 
-    def run_once(p):
-        return poll_loop(p, watch, args.out, hz=args.hz, seconds=args.seconds,
-                         write_queue=write_queue, emit_write=emit_write)
+    prev_sigterm = None
+    prev_sigint = None
+    signals_installed = False
+
+    def _handle_stop(_signum, _frame):
+        stop_event.set()
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+            prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+            signals_installed = True
+        except (ValueError, OSError):
+            signals_installed = False
+
+    consecutive_failures = 0
+    reconnected = False
+
+    def on_healthy_tick():
+        nonlocal consecutive_failures
+        consecutive_failures = 0
 
     try:
-        try:
-            tracker, guard = run_once(probe)
-        except Exception as e:  # noqa: BLE001 - reconnect once
-            if args.mock:
-                raise
-            err(f"transport error ({e}); re-attaching once...")
-            probe.close()
+        while True:
             try:
-                probe = connect_with_retry(
-                    lambda: PyocdProbe(target_override=args.target))
-            except AttachError as usb:
-                err(str(usb))
-                return EXIT_USB
-            except RuntimeError as no_probe:
-                err(str(no_probe))
-                return EXIT_NO_PROBE
-            tracker, guard = run_once(probe)
+                tracker, guard = poll_loop(
+                    probe, watch, args.out, hz=args.hz, seconds=args.seconds,
+                    write_queue=write_queue, emit_write=emit_write,
+                    stop_event=stop_event, append=reconnected,
+                    on_healthy_tick=on_healthy_tick)
+                break
+            except Exception as e:  # noqa: BLE001 - bounded reconnect
+                if args.mock:
+                    raise
+                drain_disconnected()
+                consecutive_failures += 1
+                if stop_event.is_set():
+                    return EXIT_OK
+                if consecutive_failures > MAX_RECONNECTS:
+                    err(f"transport error ({e}); exceeded {MAX_RECONNECTS} reconnect attempts")
+                    return EXIT_USB
+                err(f"transport error ({e}); re-attaching "
+                    f"({consecutive_failures}/{MAX_RECONNECTS})...")
+                probe.close()
+                try:
+                    probe = connect_with_retry(
+                        lambda: PyocdProbe(target_override=args.target))
+                except AttachError as usb:
+                    err(str(usb))
+                    return EXIT_USB
+                except RuntimeError as no_probe:
+                    err(str(no_probe))
+                    return EXIT_NO_PROBE
+                reconnected = True
+        if stop_event.is_set():
+            drain_disconnected()
+            return EXIT_OK
         ok, detail = check_budgets(tracker, guard, len(watch))
         print(f"{'mock done' if args.mock else 'done'}: {detail}")
         if not ok:
@@ -893,6 +1017,12 @@ def main(argv=None):
             return EXIT_BUDGET
         return EXIT_OK
     finally:
+        if signals_installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
+            except (ValueError, OSError):
+                pass
         probe.close()
 
 

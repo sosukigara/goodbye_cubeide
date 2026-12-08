@@ -2,7 +2,7 @@
 // the chunking contract (bounded reads, event-loop yields, byte-exact copy) is
 // testable without a VSCode host. src/extension.ts owns the UI around it.
 
-import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, ftruncateSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { assertCsvHeader, CSV_HEADER } from "./poller.js";
 
 /** Read/write granularity of the copy. One chunk is one event-loop stall. */
@@ -67,12 +67,19 @@ export async function copyCsvToFile(
   opts: CsvCopyOptions = {},
 ): Promise<CsvCopyResult> {
   const chunkBytes = Math.max(1, Math.floor(opts.chunkBytes ?? CSV_EXPORT_CHUNK_BYTES));
-  let srcFd: number;
+  let srcFd = -1;
   let total: number;
   try {
     srcFd = openSync(src, "r");
     total = fstatSync(srcFd).size;
   } catch (err) {
+    if (srcFd >= 0) {
+      try {
+        closeSync(srcFd);
+      } catch {
+        // Best-effort close on stat failure.
+      }
+    }
     return { ok: false, cause: "missing", reason: reason(err) };
   }
 
@@ -81,6 +88,7 @@ export async function copyCsvToFile(
   let destFd = -1;
   let readPos = 0;
   let bytesWritten = 0;
+  let lastCompleteBytes = 0;
   let wroteAnything = false;
   let finished = false;
   let rows = 0;
@@ -113,6 +121,7 @@ export async function copyCsvToFile(
       readPos += got;
 
       let scanStart = 0;
+      let headerNlInChunk = -1;
       if (!headerChecked) {
         const nlIdx = view.indexOf(0x0a);
         if (nlIdx < 0) {
@@ -137,13 +146,16 @@ export async function copyCsvToFile(
           return err;
         }
         headerChecked = true;
+        headerNlInChunk = nlIdx;
         scanStart = nlIdx + 1;
       }
 
+      let lastNlInChunk = headerNlInChunk;
       // Zero-allocation byte scan for non-blank data rows across chunk boundaries.
       for (let i = scanStart; i < got; i += 1) {
         const b = view[i]!;
         if (b === 0x0a) {
+          lastNlInChunk = i;
           if (lineHasNonWs) {
             rows += 1;
             lineHasNonWs = false;
@@ -163,8 +175,12 @@ export async function copyCsvToFile(
           bytesWritten += prefixBuf.length;
         }
       }
+      const destOffsetBeforeChunk = bytesWritten;
       writeAll(destFd, view, got);
       bytesWritten += got;
+      if (lastNlInChunk >= 0) {
+        lastCompleteBytes = destOffsetBeforeChunk + lastNlInChunk + 1;
+      }
       wroteAnything = true;
       opts.onProgress?.(readPos, total);
       await yieldToEventLoop();
@@ -188,21 +204,30 @@ export async function copyCsvToFile(
     }
     finished = true;
 
-    // The sidecar flushes per tick, so the host can catch it mid-row: that
-    // trailing fragment is a row, and it is the one that needs the "\n".
-    if (lineHasNonWs) {
-      rows += 1;
-      writeSync(destFd, "\n");
-      bytesWritten += 1;
+    // If the sidecar was caught mid-row (trailing bytes after the last LF),
+    // trim the incomplete trailing line instead of appending "\n" to a partial row.
+    if (bytesWritten > lastCompleteBytes) {
+      ftruncateSync(destFd, lastCompleteBytes);
+      bytesWritten = lastCompleteBytes;
     }
     return { ok: true, rows, bytes: bytesWritten };
   } catch (err) {
     return { ok: false, cause: "io", reason: reason(err) };
   } finally {
     if (destFd >= 0) {
-      closeSync(destFd);
+      try {
+        closeSync(destFd);
+      } catch {
+        // Independent cleanup so srcFd and unlink still run.
+      }
     }
-    closeSync(srcFd);
+    if (srcFd >= 0) {
+      try {
+        closeSync(srcFd);
+      } catch {
+        // Best-effort close.
+      }
+    }
     if (destFd >= 0 && wroteAnything && !finished) {
       // Half a copy is worse than none: drop the truncated export.
       try {

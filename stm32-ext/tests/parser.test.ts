@@ -6,7 +6,14 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { eclipseWorkspaceRoot, mergeWithIoc, parseCproject, parseIoc } from "../src/parser/index.js";
+import {
+  eclipseWorkspaceRoot,
+  lookupMcu,
+  mergeWithIoc,
+  parseCproject,
+  parseIoc,
+  resolveWorkspaceLoc,
+} from "../src/parser/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = (name: string): string => readFileSync(join(HERE, "fixtures", name), "utf8");
@@ -64,7 +71,7 @@ describe("real-project fixtures match expected JSON", () => {
     expect(debug?.noExceptions).toBe(false);
   });
 
-  it("pid_tuner_stm_bridge: empty sourceEntries trap (:104)", () => {
+  it("pid_tuner_stm_bridge: empty name='' sourcePath maps to project root '.' (:104)", () => {
     const cfg = parseCproject(FIX("pid_tuner_stm_bridge.cproject"), {
       projectNameHint: "pid_tuner_stm_bridge",
     });
@@ -73,9 +80,8 @@ describe("real-project fixtures match expected JSON", () => {
     expect([...cfg.mcuFlags.argv]).toEqual(G474_ARGV);
     expect([...cfg.includes]).toEqual(G474_INCLUDES);
     expect([...cfg.defines]).toEqual(G474_DEFINES);
-    // Empty name="" entries are dropped, parsing continues with a warning.
-    expect(cfg.sourceEntries).toEqual([]);
-    expect(cfg.warnings.some((w) => w.includes("empty sourceEntries"))).toBe(true);
+    // In Eclipse CDT, <entry kind="sourcePath" name=""/> means the project root.
+    expect(cfg.sourceEntries).toEqual(["."]);
     expect(cfg.otherLinkerFlags).not.toContain("-Wl,--allow-multiple-definition");
   });
 
@@ -193,5 +199,124 @@ describe("eclipseWorkspaceRoot", () => {
   it("starts at the given directory and stops at the filesystem root", () => {
     expect(eclipseWorkspaceRoot("/ws/unit_omni3", () => false)).toBe("/ws/unit_omni3");
     expect(eclipseWorkspaceRoot("/", () => true)).toBe("/");
+  });
+});
+
+describe("audit fixes: cproject XML, MCU table, workspaceLoc, ioc", () => {
+  it("omits -mfpu=none for non-FPU MCUs", () => {
+    const xml = `
+      <cproject>
+        <project name="g0_app"/>
+        <configuration name="Debug">
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.target_mcu" value="STM32G071RBTx"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.fpu" value="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.fpu.value.none"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.floatabi" value="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.floatabi.value.soft"/>
+        </configuration>
+      </cproject>
+    `;
+    const cfg = parseCproject(xml);
+    expect(cfg.fpu).toBe("");
+    expect(cfg.mcuFlags.mfpu).toBe("");
+    expect(cfg.mcuFlags.argv).toEqual(["-mcpu=cortex-m0plus", "-mthumb", "-mfloat-abi=soft"]);
+  });
+
+  it("separates C and C++ language standards even when C appears first", () => {
+    const xml = `
+      <cproject>
+        <project name="mixed_app"/>
+        <configuration name="Debug">
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.option.target_mcu" value="STM32G474RETx"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.option.languagestandard" value="...value.gnu11"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.option.languagestandard" value="...value.gnupp20"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.option.noexceptions" value="true"/>
+          <option superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.option.nortti" value="false"/>
+        </configuration>
+      </cproject>
+    `;
+    const cfg = parseCproject(xml);
+    const dbg = cfg.configurations[0]!;
+    expect(dbg.cStandard).toBe("gnu11");
+    expect(dbg.cppStandard).toBe("gnupp20");
+    expect(dbg.noExceptions).toBe(true);
+    expect(dbg.noRtti).toBe(false);
+  });
+
+  it("handles self-closing <configuration/>, XML comments, and '>' inside quoted attributes", () => {
+    const xml = `
+      <cproject>
+        <!-- <configuration name="CommentedOut"><option superClass="option.target_mcu" value="STM32F030"/></configuration> -->
+        <configuration configurationName="Debug"/>
+        <configuration name="Debug">
+          <option superClass="option.target_mcu" value="STM32F407VGTx"/>
+          <option superClass="definedsymbols">
+            <listOptionValue value="GT_EXPR=a>b"/>
+          </option>
+          <option superClass="linker.option.paths">
+            <listOptionValue value="&quot;../Drivers/CMSIS/Lib/GCC&quot;"/>
+          </option>
+          <option superClass="linker.option.libs">
+            <listOptionValue value="arm_cortexM4lf_math"/>
+          </option>
+          <sourceEntries>
+            <entry kind="sourcePath" name="Core" excluding="Src/unused.c|Src/legacy/"/>
+          </sourceEntries>
+        </configuration>
+      </cproject>
+    `;
+    const cfg = parseCproject(xml);
+    expect(cfg.configurations).toHaveLength(1);
+    expect(cfg.mcu).toBe("STM32F407VGTx");
+    expect(cfg.defines).toContain("GT_EXPR=a>b");
+    expect(cfg.libraryPaths).toEqual(["../Drivers/CMSIS/Lib/GCC"]);
+    expect(cfg.libraries).toEqual(["arm_cortexM4lf_math"]);
+    expect(cfg.sourceExclusions).toEqual(["Core/Src/unused.c", "Core/Src/legacy/"]);
+  });
+
+  it("emits both FPU and FloatABI divergence warnings when both diverge", () => {
+    const xml = `
+      <cproject>
+        <configuration name="Debug">
+          <option superClass="option.target_mcu" value="STM32G474RETx"/>
+          <option superClass="option.fpu" value="...value.fpv5-d16"/>
+          <option superClass="option.floatabi" value="...value.soft"/>
+        </configuration>
+      </cproject>
+    `;
+    const cfg = parseCproject(xml);
+    expect(cfg.warnings.some((w) => w.includes("FPU divergence"))).toBe(true);
+    expect(cfg.warnings.some((w) => w.includes("FloatABI divergence"))).toBe(true);
+  });
+
+  it("mcuTable matches longest prefix for STM32WBA, STM32WB0, STM32WL3, STM32F76/77, F2, L1, U0, U3, N6, MP1", () => {
+    expect(lookupMcu("STM32WBA52CGUx").entry).toMatchObject({ mcpu: "cortex-m33", mfpu: "fpv5-sp-d16" });
+    expect(lookupMcu("STM32WB09KEVx").entry).toMatchObject({ mcpu: "cortex-m0plus", mfpu: "", mfloatAbi: "soft" });
+    expect(lookupMcu("STM32WL33CCVx").entry).toMatchObject({ mcpu: "cortex-m0plus", mfpu: "", mfloatAbi: "soft" });
+    expect(lookupMcu("STM32F767ZITx").entry).toMatchObject({ mcpu: "cortex-m7", mfpu: "fpv5-d16" });
+    expect(lookupMcu("STM32F746NGHx").entry).toMatchObject({ mcpu: "cortex-m7", mfpu: "fpv5-sp-d16" });
+    expect(lookupMcu("STM32F207ZGTx").entry).toMatchObject({ mcpu: "cortex-m3", mfpu: "" });
+    expect(lookupMcu("STM32L152RETx").entry).toMatchObject({ mcpu: "cortex-m3", mfpu: "" });
+    expect(lookupMcu("STM32U083RCTx").entry).toMatchObject({ mcpu: "cortex-m0plus", mfpu: "" });
+    expect(lookupMcu("STM32U385RGTx").entry).toMatchObject({ mcpu: "cortex-m33", mfpu: "fpv5-sp-d16" });
+    expect(lookupMcu("STM32N657X0Hx").entry).toMatchObject({ mcpu: "cortex-m55", mfpu: "fpv5-d16" });
+    expect(lookupMcu("STM32MP157CAAx").entry).toMatchObject({ mcpu: "cortex-m4", mfpu: "fpv4-sp-d16" });
+  });
+
+  it("resolveWorkspaceLoc supports ${ProjDirPath}, ${ConfigName}, and optional leading slash/backslash", () => {
+    const opts = {
+      projectNameHint: "app",
+      projectDir: "/ws/app",
+      configName: "Release",
+      workspaceRoots: { app: "/ws/app", shared: "C:\\ws\\shared" },
+    };
+    expect(resolveWorkspaceLoc("${ProjDirPath}/Core/Inc", opts).resolved).toBe("/ws/app/Core/Inc");
+    expect(resolveWorkspaceLoc("${ProjDirPath}/${ConfigName}", opts).resolved).toBe("/ws/app/Release");
+    expect(resolveWorkspaceLoc("${workspace_loc:app/Drivers}", opts).resolved).toBe("/ws/app/Drivers");
+    expect(resolveWorkspaceLoc("${workspace_loc:\\shared\\Inc}", opts).resolved).toBe("C:\\ws\\shared/Inc");
+  });
+
+  it("parseIoc handles line continuations, colon separators, and unicode escapes", () => {
+    const ioc = parseIoc("Mcu.CPN: STM32G474\\\n  RET3\nNote=hello\\u0020world\n");
+    expect(ioc.mcuCpn).toBe("STM32G474RET3");
+    expect(ioc.raw["Note"]).toBe("hello world");
   });
 });

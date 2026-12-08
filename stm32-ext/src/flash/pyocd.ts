@@ -10,6 +10,7 @@
 import { existsSync } from "node:fs";
 import { resolveTool } from "../build/backend.js";
 import {
+  causeExcerpt,
   describeElf,
   isProbeNotFound,
   type FlashRequest,
@@ -24,6 +25,19 @@ export const DEFAULT_PYOCD = "pyocd";
 /** connect mode per resetMode; `none` keeps pyOCD's default halt-connect. */
 export function connectModeOf(resetMode: FlashSettings["resetMode"]): string {
   return resetMode === "connect-under-reset" ? "under-reset" : "halt";
+}
+
+function resetTypeOptionOf(resetMode: FlashSettings["resetMode"]): string | undefined {
+  switch (resetMode) {
+    case "software-reset":
+      return "reset_type=sw_sysresetreq";
+    case "hardware-reset":
+      return "reset_type=hw";
+    case "core-reset":
+      return "reset_type=sw_core";
+    default:
+      return undefined;
+  }
 }
 
 function normalizeTarget(mcu: string): string {
@@ -46,6 +60,10 @@ export function buildPyocdArgs(
     "--format", "elf",
     "--connect", connectModeOf(settings.resetMode),
   ];
+  const resetOpt = resetTypeOptionOf(settings.resetMode);
+  if (resetOpt !== undefined) {
+    args.push("-O", resetOpt);
+  }
   // STM32_Programmer_CLI's `-rst` = run after programming; pyOCD does this
   // by default, so only an explicit "none" suppresses it.
   if (settings.resetMode === "none") {
@@ -59,10 +77,11 @@ export function buildPyocdCommand(
   mcu: string,
   settings: FlashSettings,
   req: FlashRequest,
+  cliPath?: string,
 ): string {
+  const cli = quoteArg((cliPath ?? "").trim() || DEFAULT_PYOCD);
   const args = buildPyocdArgs(mcu, settings, req);
-  const lastIdx = args.length - 1;
-  return [DEFAULT_PYOCD, ...args.map((a, i) => (i === lastIdx ? quoteArg(a) : a))].join(" ");
+  return [cli, ...args.map(quoteArg)].join(" ");
 }
 
 export function resolvePyocdPath(configured: string): { cli: string; searched: string[]; found: boolean } {
@@ -95,8 +114,24 @@ const FLASH_TIMEOUT_MS = 5 * 60_000;
 export const NO_PROBE_MESSAGE =
   "ST-LINK が見つかりません。USB ケーブルの接続と拡張ボードの電源を確認してください";
 
+export const MULTI_PROBE_MESSAGE =
+  "複数のデバッグプローブが検出されました。pyocd load が選択プロンプトで停止するのを防ぐため、"
+  + "対象以外のプローブを取り外してから再試行してください。";
+
 function noProbeInListing(output: string): boolean {
   return /No available debug probes are connected/i.test(output);
+}
+
+/** Count numbered probe rows in `pyocd list -q` output (e.g. `  0  STLink ...`). */
+export function countProbesInListing(output: string): number {
+  let count = 0;
+  for (const raw of output.split("\n")) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trim();
+    if (/^\d+\s+\S+/.test(line)) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export async function runPyocdFlash(
@@ -105,8 +140,8 @@ export async function runPyocdFlash(
   req: FlashRequest,
   spawn?: SpawnFn,
 ): Promise<FlashResult> {
-  const command = buildPyocdCommand(mcu, settings, req);
   const resolved = resolvePyocdPath(DEFAULT_PYOCD);
+  const command = buildPyocdCommand(mcu, settings, req, resolved.found ? resolved.cli : DEFAULT_PYOCD);
   const headDetails = [
     describeElf(req.elfPath),
     `cli: ${resolved.cli} (${resolved.found ? "found" : "NOT FOUND"})`,
@@ -139,6 +174,13 @@ export async function runPyocdFlash(
       details: [...headDetails, `argv: ${buildPyocdArgs(mcu, settings, req).join(" ")}`],
     };
   }
+  if (!existsSync(req.elfPath)) {
+    return {
+      ok: false, command, retryable: false,
+      message: `Flash refused: ELF file not found: "${req.elfPath}".`,
+      details: headDetails,
+    };
+  }
   if (!resolved.found) {
     return {
       ok: false, command, retryable: false,
@@ -156,10 +198,10 @@ export async function runPyocdFlash(
     const { spawnCli } = await import("./spawn.js");
     spawn = spawnCli;
   }
-  // Pre-flight: `pyocd load` blocks forever when no probe is attached, so ask
-  // the CLI to list probes first. It answers in about a second and exits.
+  // Pre-flight: `pyocd load` blocks forever when no probe is attached, and
+  // prompts interactively on stdin when >1 probes are attached.
   const listStarted = Date.now();
-  let listing: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
+  let listing: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean; aborted?: boolean };
   try {
     listing = await spawn(resolved.cli, PROBE_LIST_ARGS, PROBE_LIST_TIMEOUT_MS);
   } catch (err) {
@@ -184,14 +226,14 @@ export async function runPyocdFlash(
       ok: false, command, retryable: true,
       message: NO_PROBE_MESSAGE,
       details: [...headDetails,
-        `pyocd list (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
+        `pyocd list (${Date.now() - listStarted}ms): ${causeExcerpt(listed)}`],
     };
   }
   if (isProbeBusyOutput(listed)) {
     return {
       ok: false, command, stdout: listed, retryable: false,
       message: PROBE_BUSY_MESSAGE,
-      details: [...headDetails, `pyocd list (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
+      details: [...headDetails, `pyocd list (${Date.now() - listStarted}ms): ${causeExcerpt(listed)}`],
     };
   }
   if (listing.exitCode !== 0) {
@@ -199,12 +241,27 @@ export async function runPyocdFlash(
       ok: false, command, stdout: listed, retryable: true,
       message: isProbeNotFound(listed)
         ? NO_PROBE_MESSAGE
-        : `pyocd probe 確認に失敗しました (exit ${listing.exitCode}): ${lastLines(listed)}`,
-      details: [...headDetails, `pyocd list exit=${listing.exitCode} (${Date.now() - listStarted}ms): ${lastLines(listed)}`],
+        : `pyocd probe 確認に失敗しました (exit ${listing.exitCode}): ${causeExcerpt(listed)}`,
+      details: [...headDetails, `pyocd list exit=${listing.exitCode} (${Date.now() - listStarted}ms): ${causeExcerpt(listed)}`],
+    };
+  }
+  const probeCount = countProbesInListing(listed);
+  if (probeCount === 0) {
+    return {
+      ok: false, command, stdout: listed, retryable: true,
+      message: NO_PROBE_MESSAGE,
+      details: [...headDetails, `pyocd list returned 0 probes (${Date.now() - listStarted}ms): ${causeExcerpt(listed)}`],
+    };
+  }
+  if (probeCount > 1) {
+    return {
+      ok: false, command, stdout: listed, retryable: false,
+      message: `${MULTI_PROBE_MESSAGE} (${probeCount} probes)`,
+      details: [...headDetails, `pyocd list returned ${probeCount} probes (${Date.now() - listStarted}ms): ${causeExcerpt(listed)}`],
     };
   }
   const started = Date.now();
-  let out: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
+  let out: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean; aborted?: boolean };
   try {
     out = await spawn(resolved.cli, buildPyocdArgs(mcu, settings, req), FLASH_TIMEOUT_MS);
   } catch (err) {
@@ -236,24 +293,19 @@ export async function runPyocdFlash(
     return {
       ok: false, command, stdout: combined, retryable: false,
       message: PROBE_BUSY_MESSAGE,
-      details: [...tailDetails, `cause: ${lastLines(combined)}`],
+      details: [...tailDetails, `cause: ${causeExcerpt(combined)}`],
     };
   }
   if (isProbeNotFound(combined)) {
     return {
       ok: false, command, stdout: combined, retryable: true,
-      message: `プローブ未検出 — ST-LINK接続・udevを確認し1回再試行してください。原因: ${lastLines(combined)}`,
+      message: `プローブ未検出 — ST-LINK接続・udevを確認し1回再試行してください。原因: ${causeExcerpt(combined)}`,
       details: tailDetails,
     };
   }
   return {
     ok: false, command, stdout: combined,
-    message: `書き込み失敗 (exit ${out.exitCode})。原因: ${lastLines(combined)}`,
+    message: `書き込み失敗 (exit ${out.exitCode})。原因: ${causeExcerpt(combined)}`,
     details: tailDetails,
   };
-}
-
-function lastLines(output: string, maxLines = 4): string {
-  const lines = output.split("\n").map((l) => l.trim()).filter((l) => l);
-  return lines.slice(-maxLines).join(" / ");
 }

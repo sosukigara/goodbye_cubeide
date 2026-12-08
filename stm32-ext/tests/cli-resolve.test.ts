@@ -12,6 +12,7 @@ import { STRIP_HINT } from "../src/live/elfResolver.js";
 import {
   RESOLVE_EXIT_CODE,
   defaultProbeOpScript,
+  defaultSpawnWorker,
   resolveCliPaths,
   resolveSymbol,
   type CliPathsResult,
@@ -416,5 +417,21 @@ describe("defaultProbeOpScript", () => {
     // check and the cwd fallback is returned.
     expect(defaultProbeOpScript("/", fakeFs([]), "/"))
       .toBe(join("/", "scripts", "probe_op.py"));
+  });
+});
+
+describe("defaultSpawnWorker signal cleanup", () => {
+  it("removes SIGINT/SIGTERM listeners after child exits", async () => {
+    const sigintBefore = process.listenerCount("SIGINT");
+    const sigtermBefore = process.listenerCount("SIGTERM");
+    const res = await defaultSpawnWorker(
+      process.execPath,
+      "-v",
+      "{}",
+      5000,
+    );
+    expect(res.exitCode).toBe(0);
+    expect(process.listenerCount("SIGINT")).toBe(sigintBefore);
+    expect(process.listenerCount("SIGTERM")).toBe(sigtermBefore);
   });
 });

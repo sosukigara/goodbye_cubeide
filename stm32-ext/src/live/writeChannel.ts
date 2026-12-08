@@ -3,6 +3,8 @@
 // stdout as `WRITE-RESULT {json}`. Pure string/JSON handling — no vscode —
 // so the round trip is unit-testable.
 
+import { StringDecoder } from "node:string_decoder";
+
 export const WRITE_RESULT_PREFIX = "WRITE-RESULT ";
 
 export interface WriteResult {
@@ -14,6 +16,12 @@ export interface WriteResult {
   readonly error?: string | undefined;
   /** Write landed, but the word already reads back differently. */
   readonly note?: string | undefined;
+}
+
+export interface WriteRequestOptions {
+  readonly bitOffset?: number | undefined;
+  readonly bitSize?: number | undefined;
+  readonly kind?: string | undefined;
 }
 
 /**
@@ -32,8 +40,58 @@ export function buildWriteRequest(
   value: string,
   symbolBase: string,
   symbolSize: number,
+  options?: WriteRequestOptions,
 ): string {
-  return JSON.stringify({ id, op: "write", address, size, value, base: symbolBase, symbolSize });
+  const payload: Record<string, unknown> = {
+    id, op: "write", address, size, value, base: symbolBase, symbolSize,
+  };
+  if (options?.bitOffset !== undefined && options?.bitSize !== undefined) {
+    payload["bitOffset"] = options.bitOffset;
+    payload["bitSize"] = options.bitSize;
+  }
+  if (options?.kind !== undefined) {
+    payload["kind"] = options.kind;
+  }
+  return JSON.stringify(payload);
+}
+
+/**
+ * UTF-8 stream line framer: reassembles stdout chunks split mid-line or
+ * mid-codepoint before feeding complete lines to `PendingWrites.settle()`.
+ */
+export class LineFramer {
+  private decoder = new StringDecoder("utf8");
+  private carry = "";
+
+  push(chunk: Buffer | string): string[] {
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    if (text === "") {
+      return [];
+    }
+    const combined = this.carry + text;
+    const parts = combined.split("\n");
+    this.carry = parts.pop() ?? "";
+    const out: string[] = [];
+    for (const part of parts) {
+      out.push(part.endsWith("\r") ? part.slice(0, -1) : part);
+    }
+    return out;
+  }
+
+  flush(): string[] {
+    const tail = this.carry + this.decoder.end();
+    this.carry = "";
+    this.decoder = new StringDecoder("utf8");
+    if (tail === "") {
+      return [];
+    }
+    return [tail.endsWith("\r") ? tail.slice(0, -1) : tail];
+  }
+
+  reset(): void {
+    this.carry = "";
+    this.decoder = new StringDecoder("utf8");
+  }
 }
 
 /** Parse a sidecar stdout line; null for anything that is not a result. */

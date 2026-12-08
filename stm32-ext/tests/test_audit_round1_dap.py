@@ -109,3 +109,24 @@ def test_failed_reattach_keeps_existing_session(tmp_path, monkeypatch):
     assert adapter.target is first
     responses = adapter.stdout.getvalue().decode()
     assert '"success": false' in responses
+
+
+def test_disconnect_respects_suspend_debuggee(tmp_path):
+    """disconnect with suspendDebuggee=True must close without resuming."""
+    res = tmp_path / "resolution.json"
+    res.write_text(json.dumps(RESOLUTION), encoding="utf-8")
+    adapter = dap.Adapter(io.BytesIO(), io.BytesIO(), mock_args(res))
+    adapter.dispatch(attach_req(1))
+    tgt = adapter.target
+    assert tgt is not None
+    resumed, closed = [], []
+    orig_close = tgt.close
+    tgt.resume = lambda: resumed.append(1)
+    tgt.close = lambda: (closed.append(1), orig_close())
+    adapter.dispatch({
+        "type": "request", "seq": 2, "command": "disconnect",
+        "arguments": {"suspendDebuggee": True},
+    })
+    assert resumed == [], "suspendDebuggee=True must not resume the halted MCU"
+    assert closed == [1], "disconnect must still close the probe"
+    assert adapter.target is None

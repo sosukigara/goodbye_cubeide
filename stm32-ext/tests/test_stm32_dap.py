@@ -243,3 +243,133 @@ def test_float_set_refuses_out_of_range_instead_of_raising():
     assert value is None and "float" in problem
     assert stm32_dap.parse_set_value("nan", meta, 4)[0] is None
     assert stm32_dap.parse_set_value("1.0", meta, 4) == (0x3F800000, "")
+
+
+def test_signed_int_upper_bound_rejected():
+    meta = {"kind": "scalar", "size": 1, "signed": True, "type": "int8_t"}
+    assert stm32_dap.parse_set_value("127", meta, 1) == (127, "")
+    assert stm32_dap.parse_set_value("-128", meta, 1) == (128, "")
+    assert stm32_dap.parse_set_value("128", meta, 1)[0] is None
+    assert stm32_dap.parse_set_value("200", meta, 1)[0] is None
+    assert stm32_dap.parse_set_value("-129", meta, 1)[0] is None
+
+
+def test_double_precision_nan_inf_and_bitfield_bounds():
+    import struct
+    dbl_meta = {"kind": "float", "size": 8, "signed": True, "type": "double"}
+    raw_pi = int.from_bytes(struct.pack("<d", 3.14159265358979), "little")
+    assert stm32_dap.decode_value(raw_pi, dbl_meta) == "3.14159265358979"
+    flt_meta = {"kind": "float", "size": 4, "signed": True, "type": "float"}
+    assert stm32_dap.decode_value(0x7FC00000, flt_meta).startswith("NaN (0x7fc00000)")
+    assert stm32_dap.decode_value(0x7F800000, flt_meta).startswith("Inf (0x7f800000)")
+    assert stm32_dap.decode_value(0xFF800000, flt_meta).startswith("-Inf (0xff800000)")
+    bad_bf = {"kind": "bitfield", "size": 1, "signed": False,
+              "bit_size": 6, "bit_offset": 4}
+    assert "範囲外" in stm32_dap.decode_value(0xFF, bad_bf)
+
+
+def test_evaluate_struct_array_and_pagination(tmp_path):
+    rich_res = {
+        "symbols": [
+            {"name": "drive.kp", "address": "0x20000000", "size": 4,
+             "type": "float", "kind": "float", "signed": True},
+            {"name": "wheels[0]", "address": "0x20000010", "size": 4,
+             "type": "int32_t", "kind": "scalar", "signed": True},
+            {"name": "wheels[1]", "address": "0x20000014", "size": 4,
+             "type": "int32_t", "kind": "scalar", "signed": True},
+            {"name": "wheels[2]", "address": "0x20000018", "size": 4,
+             "type": "int32_t", "kind": "scalar", "signed": True},
+        ],
+        "tree": {"name": "root", "path": "", "children": [
+            {"name": "drive", "path": "drive", "type": "DriveState",
+             "kind": "struct", "address": "0x20000000", "children": [
+                 {"name": "kp", "path": "drive.kp", "children": []}]},
+            {"name": "wheels", "path": "wheels", "type": "int32_t[3]",
+             "kind": "array", "address": "0x20000010", "children": [
+                 {"name": "[0]", "path": "wheels[0]", "children": []},
+                 {"name": "[1]", "path": "wheels[1]", "children": []},
+                 {"name": "[2]", "path": "wheels[2]", "children": []}]},
+            {"name": "empty_s", "path": "empty_s", "type": "EmptyStruct",
+             "kind": "struct", "children": []},
+        ]},
+    }
+    res_path = tmp_path / "rich.json"
+    res_path.write_text(json.dumps(rich_res), encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, DAP, "--mock", "--resolution", str(res_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, cwd=SCRIPTS)
+    client = DapClient(proc)
+    try:
+        init = client.request("initialize", {"adapterID": "stm32-dap"})
+        assert init["body"]["supportsTerminateRequest"] is True
+        assert client.request("attach", {"elf": "/tmp/fake.elf"})["success"] is True
+
+        # Watch / Live Expression on a struct returns expandable variablesReference
+        ev_struct = client.request("evaluate", {"expression": "drive", "context": "watch"})
+        assert ev_struct["success"] is True
+        assert ev_struct["body"]["type"] == "DriveState"
+        assert ev_struct["body"]["namedVariables"] == 1
+        assert ev_struct["body"]["variablesReference"] != 0
+        kids = client.request("variables", {
+            "variablesReference": ev_struct["body"]["variablesReference"]})
+        assert [v["name"] for v in kids["body"]["variables"]] == ["kp"]
+
+        # C-style debug.drive / drive->kp also resolve
+        ev_alias = client.request("evaluate", {"expression": "debug.drive->kp", "context": "hover"})
+        assert ev_alias["success"] is True
+        assert ev_alias["body"]["variablesReference"] == 0
+
+        # Watch on an array returns indexedVariables and supports start/count paging
+        ev_arr = client.request("evaluate", {"expression": "wheels", "context": "watch"})
+        assert ev_arr["success"] is True
+        assert ev_arr["body"]["type"] == "int32_t[3]"
+        assert ev_arr["body"]["indexedVariables"] == 3
+        page = client.request("variables", {
+            "variablesReference": ev_arr["body"]["variablesReference"],
+            "filter": "indexed", "start": 1, "count": 2})
+        assert [v["name"] for v in page["body"]["variables"]] == ["[1]", "[2]"]
+
+        # Empty struct is preserved with variablesReference == 0
+        ev_empty = client.request("evaluate", {"expression": "empty_s", "context": "watch"})
+        assert ev_empty["success"] is True
+        assert ev_empty["body"]["variablesReference"] == 0
+
+        # Unknown expression fails cleanly
+        ev_bad = client.request("evaluate", {"expression": "no.such.var", "context": "watch"})
+        assert ev_bad["success"] is False
+
+        # terminate request succeeds and exits cleanly
+        term = client.request("terminate", {})
+        assert term["success"] is True
+    finally:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_load_resolution_falls_back_to_catalog_when_debug_missing(monkeypatch):
+    def fake_run(elf, mode):
+        if mode == "--all-members":
+            raise RuntimeError("symbol `debug` not found")
+        return {
+            "symbols": [{"name": "g_motor.rpm", "address": "0x20000100", "size": 4}],
+            "roots": [{"name": "g_motor", "path": "g_motor", "kind": "struct",
+                       "type": "Motor", "children": [
+                           {"name": "rpm", "path": "g_motor.rpm", "children": []}]}],
+        }
+    monkeypatch.setattr(stm32_dap, "_run_elf_resolve", fake_run)
+    res = stm32_dap.load_resolution("/tmp/no_debug.elf", None)
+    assert res["symbols"][0]["name"] == "g_motor.rpm"
+    assert res["tree"]["children"][0]["path"] == "g_motor"
+
+
+def test_entry_value_does_not_default_zero_size_to_four():
+    import io
+    import types
+    adapter = stm32_dap.Adapter(
+        io.BytesIO(), io.BytesIO(),
+        types.SimpleNamespace(elf=None, target=None, mock=True, resolution=None))
+    adapter.target = stm32_dap.Target(stm32_dap.MockTarget(), True)
+    assert adapter.entry_value({"meta": {"address": "0x20000000", "size": 0}}) == "(型不明)"

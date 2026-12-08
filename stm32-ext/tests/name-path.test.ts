@@ -167,18 +167,29 @@ describe("the webview twin agrees with the host", () => {
     expect(panel["npCandidates"]!(paths)).toEqual(completionCandidates(paths));
   });
 
-  it("agrees on noise (mangled, dunder and std internals)", () => {
+  it("agrees on noise (ABI/libc internals filtered; user C++ globals & std::array kept)", () => {
     const names = [
       "sys.loop_hz", "debug.target_transform.vx", "constructor",
-      "_ZN10__cxxabiv119__terminate_handlerE", "__sf", "__env",
-      "_impure_ptr", "foo._M_elems[0].State", "",
+      "_ZN5robot5stateE", "_ZN5robot5stateE.vel", "_ZL7s_count",
+      "foo._M_elems[0].State",
+      "_ZN10__cxxabiv119__terminate_handlerE", "_ZTV5Motor", "_ZTI5Motor",
+      "__sf", "__env", "__dso_handle", "_impure_ptr", "_impure_data",
+      ".L12", "",
     ];
     for (const name of names) {
       expect(panel["npIsNoise"]!(name), name).toBe(isNoiseVariable(name));
     }
     expect(isNoiseVariable("sys.loop_hz")).toBe(false);
+    expect(isNoiseVariable("_ZN5robot5stateE")).toBe(false);
+    expect(isNoiseVariable("_ZN5robot5stateE.vel")).toBe(false);
+    expect(isNoiseVariable("foo._M_elems[0].State")).toBe(false);
     expect(isNoiseVariable("_ZN10__cxxabiv119__terminate_handlerE")).toBe(true);
+    expect(isNoiseVariable("_ZTV5Motor")).toBe(true);
     expect(isNoiseVariable("__sf")).toBe(true);
+    expect(isNoiseVariable("__dso_handle")).toBe(true);
+    expect(isNoiseVariable("_impure_ptr")).toBe(true);
+    expect(isNoiseVariable("_impure_data")).toBe(true);
+    expect(isNoiseVariable(".L12")).toBe(true);
   });
 
   it("is safe to inline in a <script> block", () => {

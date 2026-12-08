@@ -1,0 +1,23 @@
+{
+  "cmd.showProject.title": "STM32: プロジェクトパネルを表示",
+  "cmd.showBuild.title": "STM32: ビルドパネルを表示",
+  "cmd.showFlash.title": "STM32: 書き込みパネルを表示",
+  "cmd.showLive.title": "STM32: 監視変数パネルを表示",
+  "cmd.showVariables.title": "STM32: 変数パネルを開く",
+  "cmd.showGraph.title": "STM32: グラフパネルを開く",
+  "cmd.showLog.title": "STM32: ログパネルを表示",
+  "cmd.flash.title": "STM32: ELF を書き込む (確認 + 検証)",
+  "cmd.buildAndFlash.title": "STM32: ビルドしてから書き込む (ELF 自動選択・確認 + 検証)",
+  "cmd.selectProject.title": "STM32: 対象プロジェクトを選択",
+  "cmd.diagnose.title": "STM32: 診断 (CubeIDE / CLI / 設定)",
+  "cmd.build.title": "STM32: ビルド (Ninja + ccache)",
+  "cmd.openBuildDiag.title": "STM32: ビルドエラーの位置を開く",
+  "cfg.flashTool.desc": "書き込みツール。pyocd (推奨) は live 監視と同じライブラリで追加インストール不要。cubeprogr は STM32CubeProgrammer_CLI を使用。",
+  "cfg.cliPath.desc": "STM32CubeProgrammer CLI (STM32_Programmer_CLI) のパス。flashTool=cubeprogr のときのみ使用。",
+  "cfg.probe.desc": "記録用のプローブ種別。書き込み経路 (pyocd / CubeProgrammer) はどちらも接続中のプローブを自動選択するため、この値はコマンドラインに入りません。設定が空だと操作を止める検査の対象です。",
+  "cfg.interface.desc": "デバッグインターフェース (SWD / JTAG)。既定値は SWD。",
+  "cfg.resetMode.desc": "pyOCD 経路のリセット戦略。connect-under-reset は --connect under-reset、none は --no-reset になります。CubeProgrammer 経路は常に -rst で、この設定は効きません。",
+  "cfg.pollHz.desc": "Live 監視のポーリング周波数 (Hz, 1〜200)。既定値は 100Hz。",
+  "cfg.uiFontPx.desc": "サイドバーの基本文字サイズ (px, 12〜16)。変更すると即座に反映されます。",
+  "cfg.autoSetup.desc": "起動時に不足ツールを自動で導入します。拡張のストレージ内に専用 venv を作り、ninja / pyocd / pyelftools を pip で入れます(システム Python には触れません)。arm-none-eabi-gcc と python3 は自動で導入できないため対象外です。無効にすると導入せずに不足の通知だけを出します。"
+}

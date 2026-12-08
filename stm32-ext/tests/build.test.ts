@@ -1,7 +1,7 @@
 // todo3 tests: ninja generation (verbatim flags), diagnostics parsing, parity logic.
 import { describe, expect, it } from "vitest";
 import { describeBuildFailure, resolveTool, runNinja } from "../src/build/backend.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,8 +10,12 @@ import {
   classifySource,
   cxxStdFlag,
   debugBuildDirOf,
+  discoverSources,
   linkerAbsOf,
+  ninjaShellArg,
+  objOf,
   optimizationFlag,
+  renderCompileCommands,
   renderNinja,
   resolveIncludes,
   type DiscoveredSource,
@@ -104,17 +108,20 @@ describe("ninjaGen verbatim flags", () => {
     expect(ninja).toContain("-O0");
     expect(ninja).not.toContain("-Og");
   });
-  it("drops CubeIDE-only -fcyclomatic-complexity (stock GCC rejects it; no codegen effect)", () => {
-    const ninja = renderNinja(renderArgs());
-    const commands = ninja.split("\n").filter((l) => l.startsWith("  command ="));
-    expect(commands.length).toBeGreaterThan(0);
-    for (const c of commands) {
+  it("drops CubeIDE-only -fcyclomatic-complexity and drops -fstack-usage only when ccache is active", () => {
+    const ninjaCached = renderNinja(renderArgs());
+    const cachedCommands = ninjaCached.split("\n").filter((l) => l.startsWith("  command ="));
+    expect(cachedCommands.length).toBeGreaterThan(0);
+    for (const c of cachedCommands) {
       expect(c).not.toContain("-fcyclomatic-complexity");
+      expect(c).not.toContain("-fstack-usage");
     }
-    expect(ninja).toContain("-fstack-usage");
-    expect(ninja).toContain("dropped CubeIDE-only analysis flags");
+    expect(ninjaCached).toContain("dropped CubeIDE-only analysis flags");
+
+    const ninjaUncached = renderNinja({ ...renderArgs(), useCcache: false });
+    expect(ninjaUncached).toContain("-fstack-usage");
   });
-  it("uses ccache-prefixed toolchain and keeps all defines/includes", () => {
+  it("uses ccache-prefixed toolchain for cc/cxx only (never link/asm) and keeps all defines/includes", () => {
     const ninja = renderNinja(renderArgs());
     expect(ninja).toContain("ccache arm-none-eabi-gcc");
     expect(ninja).toContain("ccache arm-none-eabi-g++");
@@ -127,28 +134,33 @@ describe("ninjaGen verbatim flags", () => {
     expect(ninja).toContain("--specs=nosys.specs");
     expect(ninja).toContain("-Wl,--gc-sections");
   });
-  it("outputs to build-ext only and never references Debug/ as output", () => {
+  it("outputs to build-ext only, preserves source extensions in objOf, and never references Debug/ as output", () => {
     const ninja = renderNinja(renderArgs());
     expect(ninja).toContain("/fw/build-ext/unit_omni3.elf");
-    expect(ninja).toContain("build /fw/build-ext/obj/Core/Src/main.o: cc");
-    expect(ninja).toContain("build /fw/build-ext/obj/Core/Src/code.o: cxx");
-    expect(ninja).toContain("build /fw/build-ext/obj/Core/Startup/startup_stm32g474retx.o: asm");
+    expect(ninja).toContain("build /fw/build-ext/obj/Core/Src/main.c.o: cc");
+    expect(ninja).toContain("build /fw/build-ext/obj/Core/Src/code.cpp.o: cxx");
+    expect(ninja).toContain("build /fw/build-ext/obj/Core/Startup/startup_stm32g474retx.s.o: asm");
     expect(ninja).not.toMatch(/^build .*Debug\//m);
   });
-  it("assembler gets only -DDEBUG (verbatim CubeIDE template)", () => {
+  it("assembler gets only -DDEBUG and is never wrapped with ccache", () => {
     const ninja = renderNinja(renderArgs());
-    const asmRule = ninja.split("\n").find((l) => l.startsWith("  command = ccache arm-none-eabi-gcc -g3"));
+    const asmRule = ninja.split("\n").find((l) => l.startsWith("  command = arm-none-eabi-gcc -g3"));
     expect(asmRule).toBeDefined();
+    expect(asmRule).not.toContain("ccache");
     expect(asmRule).toContain("-DDEBUG");
     expect(asmRule).not.toContain("-DUSE_HAL_DRIVER");
     // The assembler runs through cpp, so it needs the same include path as C:
     // without -I a .s that #includes a device header cannot be preprocessed.
     expect(asmRule).toContain("-I");
   });
-  it("link rule mirrors Debug/makefile (Map, static, start-group libs)", () => {
+  it("link rule uses rspfile, never wraps ccache, and mirrors Debug/makefile", () => {
     const ninja = renderNinja(renderArgs());
     const linkRule = ninja.split("\n").find((l) => l.includes("Wl,--start-group"));
     expect(linkRule).toBeDefined();
+    expect(linkRule).not.toContain("ccache");
+    expect(linkRule).toContain("@$out.rsp");
+    expect(ninja).toContain("  rspfile = $out.rsp");
+    expect(ninja).toContain("  rspfile_content = $in");
     expect(ninja).toContain("-lc -lm -lstdc++ -lsupc++");
     expect(ninja).toContain("-static");
     expect(ninja).toContain("STM32G474RETX_FLASH.ld");
@@ -327,12 +339,20 @@ describe("toolchain lookup", () => {
     // ninja — a green suite that hid the very regression it was written for.
     // With the extra directory injected, the file is this test's own.
     const dir = mkdtempSync(join(tmpdir(), "stm32ext-localbin-"));
-    writeFileSync(join(dir, "stm32ext-absent-tool"), "");
+    const toolPath = join(dir, "stm32ext-absent-tool");
+    writeFileSync(toolPath, "#!/bin/sh\n");
+    chmodSync(toolPath, 0o755);
     const r = resolveTool("stm32ext-absent-tool", { PATH: "/nonexistent" }, "linux", [dir]);
     expect(r.found).toBe(true);
-    expect(r.path).toBe(join(dir, "stm32ext-absent-tool"));
+    expect(r.path).toBe(toolPath);
     // ...and it is genuinely unreachable via PATH alone.
     expect(resolveTool("stm32ext-absent-tool", { PATH: "/nonexistent" }, "linux", []).found).toBe(false);
+    // Non-executable file on POSIX is rejected.
+    const nonExec = join(dir, "stm32ext-nonexec");
+    writeFileSync(nonExec, "");
+    chmodSync(nonExec, 0o644);
+    expect(resolveTool("stm32ext-nonexec", { PATH: dir }, "linux", []).found).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
   });
   it("reports a searched list when nothing is found", () => {
     const r = resolveTool("definitely-not-a-real-tool-xyz", { PATH: "/usr/bin:/bin" });
@@ -418,6 +438,121 @@ describe("a workspace_loc include path reaches the compiler resolved", () => {
     expect(ninja).toContain("-I/ws/shared");
     expect(ninja).not.toContain("${workspace_loc}");
     expect(ninja).not.toMatch(/-I"/);
+  });
+});
+
+describe("audit fixes: ninjaGen, backend, parity", () => {
+  it("objOf prevents foo.c / foo.cpp collisions and sanitizes '..' segments", () => {
+    expect(objOf("Core/Src/foo.c")).toBe("obj/Core/Src/foo.c.o");
+    expect(objOf("Core/Src/foo.cpp")).toBe("obj/Core/Src/foo.cpp.o");
+    expect(objOf("../shared/bar.c")).toBe("obj/_up_/shared/bar.c.o");
+  });
+
+  it("ninjaShellArg quotes spaces properly on both POSIX and Windows", () => {
+    expect(ninjaShellArg("/path/with spaces/$var", "linux")).toBe('"/path/with spaces/\\$$var"');
+    expect(ninjaShellArg("C:\\Users\\My Name\\inc", "win32")).toBe('"C:\\Users\\My Name\\inc"');
+    expect(ninjaShellArg("C:\\Users\\$USER\\inc", "win32")).toBe('"C:\\Users\\$$USER\\inc"');
+  });
+
+  it("quotes $in, $out, $depfile in ninja rules and emits -L/-l and -fno-exceptions", () => {
+    const base = fakeConfig();
+    const cfg: ProjectConfig = {
+      ...base,
+      libraryPaths: ["../Drivers/CMSIS/Lib/GCC"],
+      libraries: ["arm_cortexM4lf_math"],
+      configurations: [{ ...base.configurations[0]!, noExceptions: true, noRtti: true }],
+    };
+    const ninja = renderNinja(renderArgs(cfg));
+    expect(ninja).toContain('"$in"');
+    expect(ninja).toContain('-MF "$depfile" -MT "$out" -o "$out"');
+    expect(ninja).toContain("-fno-exceptions");
+    expect(ninja).toContain("-L/fw/unit_omni3/Drivers/CMSIS/Lib/GCC");
+    expect(ninja).toContain("-larm_cortexM4lf_math");
+  });
+
+  it("renderCompileCommands emits valid JSON without ccache wrapper", () => {
+    const jsonText = renderCompileCommands(renderArgs());
+    const entries = JSON.parse(jsonText) as Array<{ directory: string; file: string; arguments: string[] }>;
+    // Only C and C++ sources (asm skipped)
+    expect(entries).toHaveLength(2);
+    expect(entries[0]!.arguments[0]).toBe("arm-none-eabi-g++");
+    expect(entries[1]!.arguments[0]).toBe("arm-none-eabi-gcc");
+    for (const e of entries) {
+      expect(e.arguments).not.toContain("ccache");
+      expect(e.directory).toBe("/fw/build-ext");
+    }
+  });
+
+  it("discoverSources respects excluding patterns for files and directories", () => {
+    const root = mkdtempSync(join(tmpdir(), "stm32ext-excl-"));
+    try {
+      mkdirSync(join(root, "Core", "Src", "legacy"), { recursive: true });
+      writeFileSync(join(root, "Core", "Src", "main.c"), "");
+      writeFileSync(join(root, "Core", "Src", "unused.c"), "");
+      writeFileSync(join(root, "Core", "Src", "legacy", "old.c"), "");
+      const { sources } = discoverSources(root, ["Core"], ["Core/Src/unused.c", "Core/Src/legacy/"]);
+      expect(sources.map((s) => s.relPath)).toEqual(["Core/Src/main.c"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("parseGccDiagnostics captures linker undefined reference, multiple definition, and FLASH overflow", () => {
+    const out = [
+      "/fw/Core/Src/main.c:88:(.text.main+0x10): undefined reference to `missing_fn'",
+      "/fw/Core/Src/dup.c:12: multiple definition of `g_flag'",
+      "arm-none-eabi-ld: region `FLASH' overflowed by 512 bytes",
+    ].join("\n");
+    const diags = parseGccDiagnostics(out);
+    expect(diags).toHaveLength(3);
+    expect(diags[0]).toMatchObject({ file: "/fw/Core/Src/main.c", line: 88, kind: "error" });
+    expect(diags[1]).toMatchObject({ file: "/fw/Core/Src/dup.c", line: 12, kind: "error" });
+    expect(diags[2]).toMatchObject({ kind: "error" });
+    expect(diags[2]?.message).toContain("overflowed by 512 bytes");
+  });
+
+  it("runNinja honors an already-aborted AbortSignal", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const res = await runNinja({ buildDir: tmpdir(), signal: ac.signal });
+    expect(res.ok).toBe(false);
+    expect(res.exitCode).toBe(130);
+  });
+
+  it("parseNmDefined preserves duplicate static symbols as a sorted multiset", () => {
+    const outA = [
+      "08000100 00000010 t helper",
+      "08000200 00000020 t helper",
+      "08000300 00000040 T main",
+    ].join("\n");
+    const outB = [
+      "08000200 00000020 t helper",
+      "08000100 00000010 t helper",
+      "08000300 00000040 T main",
+    ].join("\n");
+    const outDiff = [
+      "08000100 00000010 t helper",
+      "08000300 00000040 T main",
+    ].join("\n");
+    const mapA = parseNmDefined(outA);
+    const mapB = parseNmDefined(outB);
+    const mapDiff = parseNmDefined(outDiff);
+    expect(mapA.get("main")).toBe("T:00000040");
+    expect(mapA.get("helper")).toBe("t:00000010,t:00000020");
+    expect(checkSymbols(mapA, mapB).pass).toBe(true);
+    expect(checkSymbols(mapA, mapDiff).pass).toBe(false);
+  });
+
+  it("resolveTool supports Windows mixed-case Path and .cmd shims", () => {
+    const dir = mkdtempSync(join(tmpdir(), "stm32ext-wincmd-"));
+    try {
+      writeFileSync(join(dir, "toolshim.cmd"), "@echo off\n");
+      const r = resolveTool("toolshim", { Path: dir }, "win32", []);
+      expect(r.found).toBe(true);
+      expect(r.path).toBe(join(dir, "toolshim.cmd"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

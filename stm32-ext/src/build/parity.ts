@@ -84,32 +84,47 @@ export function parseBerkeleySize(output: string): SectionSizes {
 /**
  * Parse `arm-none-eabi-nm -S --defined-only` output into name -> "type:size".
  * Lines look like: "08001234 00000020 T main" (address may be absent for some).
+ * Duplicate static/local symbols with the same name are preserved as a sorted
+ * comma-separated multiset ("t:00000010,t:00000020") so link-order changes do
+ * not hide or flake parity checks.
  */
 export function parseNmDefined(output: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const raw of output.split("\n")) {
+  const buckets = new Map<string, string[]>();
+  for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
     if (line === "") {
       continue;
     }
     const parts = line.split(/\s+/);
     // Forms: [addr] size type name  OR  [addr] type name (no size)
+    let name = "";
+    let sig = "";
     if (parts.length === 4) {
       const size = parts[1] ?? "";
       const type = parts[2] ?? "";
-      const name = parts[3] ?? "";
-      if (name !== "") {
-        map.set(name, `${type}:${size}`);
-      }
+      name = parts[3] ?? "";
+      sig = `${type}:${size}`;
     } else if (parts.length === 3) {
       const type = parts[1] ?? "";
-      const name = parts[2] ?? "";
-      if (name !== "") {
-        const prev = map.get(name);
-        if (prev === undefined) {
-          map.set(name, `${type}:?`);
-        }
+      name = parts[2] ?? "";
+      sig = `${type}:?`;
+    }
+    if (name !== "") {
+      const list = buckets.get(name);
+      if (list === undefined) {
+        buckets.set(name, [sig]);
+      } else {
+        list.push(sig);
       }
+    }
+  }
+  const map = new Map<string, string>();
+  for (const [name, sigs] of buckets) {
+    if (sigs.length === 1) {
+      map.set(name, sigs[0]!);
+    } else {
+      sigs.sort();
+      map.set(name, sigs.join(","));
     }
   }
   return map;

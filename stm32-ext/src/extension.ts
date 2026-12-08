@@ -26,7 +26,9 @@ import {
 } from "./live/allowlist";
 import {
   buildWriteRequest,
+  LineFramer,
   PendingWrites,
+  type WriteRequestOptions,
   type WriteResult,
 } from "./live/writeChannel";
 import {
@@ -74,6 +76,7 @@ import {
   parseNewSampleLines,
   partitionOutOfWindowSymbols,
   readSessionLock,
+  removeWatchedNames,
   resolveWatchlist,
   targetOfMcu,
   usbErrorSummary,
@@ -228,13 +231,43 @@ export async function checkProbeConflict(
   return choice !== "このまま続行";
 }
 
-/** Projects directly under the opened folder (single- or container-mode). */
+const SELECTED_PROJECT_KEY = "stm32ext.selectedProject";
+let activeLivePanel: LivePanelProvider | undefined;
+let extensionStorage: vscode.Memento | undefined;
+let buildInFlight = false;
+let flashInFlight = false;
+
+function persistSelectedDir(dir: string | undefined): void {
+  setSelectedDir(dir);
+  void extensionStorage?.update(SELECTED_PROJECT_KEY, dir);
+}
+
+/** Projects across all opened workspace folders (single-, container-, and multi-root). */
 function currentProjects(): DiscoveredProject[] {
-  const folder = vscode.workspace.workspaceFolders?.[0];
-  if (folder === undefined) {
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders === undefined || folders.length === 0) {
     return [];
   }
-  return discoverProjects(folder.uri.fsPath);
+  const seen = new Set<string>();
+  const all: DiscoveredProject[] = [];
+  for (const folder of folders) {
+    for (const proj of discoverProjects(folder.uri.fsPath)) {
+      if (!seen.has(proj.dir)) {
+        seen.add(proj.dir);
+        all.push(proj);
+      }
+    }
+  }
+  all.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+  return all;
+}
+
+function exportDirUri(): vscode.Uri | undefined {
+  const sel = getSelectedDir();
+  if (sel !== undefined && sel !== "") {
+    return vscode.Uri.file(sel);
+  }
+  return vscode.workspace.workspaceFolders?.[0]?.uri;
 }
 
 /**
@@ -308,7 +341,7 @@ export function scanProjectSources(elfPath: string, resolvedNames: readonly stri
       for (const v of scanSourceVars(f, text)) {
         if (!resolved.has(v.name) && !seen.has(v.name)) {
           seen.add(v.name);
-          out.push({ name: v.name, detail: `ソース内検出 (${f.split("/").slice(-1)[0]}:${v.line})・要解決` });
+          out.push({ name: v.name, detail: `ソース内検出 (${basename(f)}:${v.line})・要解決` });
         }
       }
       if (out.length >= 120) {
@@ -336,7 +369,7 @@ export async function chooseProject(forcePick = false): Promise<string | undefin
   if (projects.length === 1) {
     const only = projects[0];
     if (only !== undefined) {
-      setSelectedDir(only.dir);
+      persistSelectedDir(only.dir);
       return only.dir;
     }
     return undefined;
@@ -352,7 +385,7 @@ export async function chooseProject(forcePick = false): Promise<string | undefin
   if (pick?.description === undefined) {
     return undefined;
   }
-  setSelectedDir(pick.description);
+  persistSelectedDir(pick.description);
   return pick.description;
 }
 
@@ -499,10 +532,14 @@ export class LivePanelProvider {
   setPostTarget(target: vscode.Webview): void {
     this.postTarget = target;
   }
+  private liveState: "idle" | "starting" | "running" | "paused" | "error" = "idle";
+  private lastStatusText = "";
+  private lastStatusDetail: string | undefined;
   /** Status summary for the combined sidebar renderer. */
-  get sidebarState(): { connected: boolean; elfPath: string; unresolved: string[] } {
+  get sidebarState(): { connected: boolean; liveState: "idle" | "starting" | "running" | "paused" | "error"; elfPath: string; unresolved: string[] } {
     return {
       connected: this.child !== undefined,
+      liveState: this.liveState,
       elfPath: this.resolution?.elf ?? "",
       unresolved: this.lastUnresolved,
     };
@@ -665,6 +702,9 @@ export class LivePanelProvider {
     this.dropSink?.(summary);
   }
   private postStatus(state: "idle" | "starting" | "running" | "paused" | "error", text: string, detail?: string): void {
+    this.liveState = state;
+    this.lastStatusText = text;
+    this.lastStatusDetail = detail;
     this.post({ kind: "live-status", state, text, ...(detail === undefined ? {} : { detail }) });
   }
   /**
@@ -672,7 +712,7 @@ export class LivePanelProvider {
    * only control surface and the graph panel a second subscriber. Both are
    * built from messages, never from an HTML assignment.
    */
-  setResolution(res: ElfResolution, mcu: string, roots?: CatalogNode[]): void {
+  setResolution(res: ElfResolution, mcu: string, roots?: CatalogNode[], opts?: { readonly autoStart?: boolean }): void {
     this.resolution = res;
     this.catalogRoots = roots;
     this.mcu = mcu;
@@ -719,7 +759,11 @@ export class LivePanelProvider {
       this.post({ kind: "live-catalog", roots: this.catalogRoots });
     }
     this.post({ kind: "live-watchlist", names: this.watchNames() });
-    void this.startSession();
+    if (opts?.autoStart !== false) {
+      void this.startSession();
+    } else {
+      this.postStatus("idle", "前回の ELF を復元しました — 監視開始で接続できます");
+    }
   }
   private closeTailFd(): void {
     if (this.tailFd !== undefined) {
@@ -966,6 +1010,9 @@ export class LivePanelProvider {
     } catch (err) {
       this.slog(`cannot signal holder pid=${lock.pid}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    if (!(await this.waitForPidExit(lock.pid))) {
+      this.slog(`holder pid=${lock.pid} did not exit within timeout; probe may still be busy`);
+    }
     try {
       unlinkSync(this.lockPath());
     } catch {
@@ -1137,10 +1184,17 @@ export class LivePanelProvider {
     if (gen !== this.sessionGen) {
       return;
     }
-    await this.spawnPoll(args);
+    await this.spawnPoll(args, gen);
   }
-  private async spawnPoll(args: string[]): Promise<void> {
+  private async spawnPoll(args: string[], expectedGen?: number): Promise<void> {
+    if (expectedGen !== undefined && expectedGen !== this.sessionGen) {
+      return;
+    }
+    const nextGen = this.sessionGen + 1;
     await this.stop();
+    if (this.sessionGen !== nextGen) {
+      return;
+    }
     // Fresh spawn clears the intentional-stop flag (see startSession).
     this.stopped = false;
     const child = spawn(sidecarPythonNow(), args, { cwd: dirname(this.csvPath) || "." });
@@ -1160,16 +1214,26 @@ export class LivePanelProvider {
     } catch {
       /* lock is best-effort */
     }
+    const stdoutFramer = new LineFramer();
+    const handleStdoutLine = (rawLine: string): void => {
+      const line = rawLine.trim();
+      if (!line) {
+        return;
+      }
+      if (this.pendingWrites.settle(line)) {
+        this.slog(`[poll] write result: ${line}`);
+        return;
+      }
+      this.slog(`[poll] ${rawLine}`);
+    };
     child.stdout?.on("data", (d: Buffer) => {
-      for (const line of String(d).split("\n")) {
-        if (!line.trim()) {
-          continue;
-        }
-        if (this.pendingWrites.settle(line.trim())) {
-          this.slog(`[poll] write result: ${line.trim()}`);
-          continue;
-        }
-        this.slog(`[poll] ${line}`);
+      for (const line of stdoutFramer.push(d)) {
+        handleStdoutLine(line);
+      }
+    });
+    child.stdout?.on("end", () => {
+      for (const line of stdoutFramer.flush()) {
+        handleStdoutLine(line);
       }
     });
     child.stderr?.on("data", (d: Buffer) => {
@@ -1434,12 +1498,9 @@ export class LivePanelProvider {
       return;
     }
     const before = this.watchNames();
-    // isUnder, not a dotted-only prefix: removing the array group
-    // `measure.drive_target_radps` must take its `[0..2]` element leaves, and
-    // a sibling whose name merely shares characters (`measure.drive_now...`)
-    // must survive — the boundary check is what tells them apart.
-    const kept = before.filter((n) =>
-      !drop.some((d) => isUnder(n, d)));
+    const kept = this.resolution !== undefined
+      ? removeWatchedNames(before, this.resolution, drop)
+      : before.filter((n) => !drop.some((d) => isUnder(n, d)));
     await this.storage?.update(WATCHLIST_KEY, kept);
     // An explicit removal is a decision even when it empties the list, so the
     // next build must not auto-seed it back.
@@ -1448,6 +1509,39 @@ export class LivePanelProvider {
     this.post({ kind: "live-watchlist", names: kept });
     const removed = before.length - kept.length;
     this.post({ kind: "live-watchlist-note", summary: `${drop.join(", ")} を除外しました (${removed} 件)` });
+    await this.restart();
+  }
+  /** Atomic batch update (add + remove) with a single storage write and restart. */
+  async updateWatchlist(addRaw: readonly string[], removeRaw: readonly string[]): Promise<void> {
+    const adds = addRaw.map((s) => s.trim()).filter((s) => s !== "");
+    const removes = removeRaw.map((s) => s.trim()).filter((s) => s !== "");
+    if (adds.length === 0 && removes.length === 0) {
+      return;
+    }
+    const before = this.watchNames();
+    let next = [...before];
+    if (adds.length > 0) {
+      const expanded = this.resolution === undefined
+        ? adds
+        : expandWatchNames(this.resolution, adds);
+      next = [...next, ...expanded.filter((n) => !next.includes(n))];
+    }
+    if (removes.length > 0) {
+      next = this.resolution !== undefined
+        ? removeWatchedNames(next, this.resolution, removes)
+        : next.filter((n) => !removes.some((d) => isUnder(n, d)));
+    }
+    const changed = next.length !== before.length || next.some((v, i) => v !== before[i]);
+    if (!changed) {
+      return;
+    }
+    await this.storage?.update(WATCHLIST_KEY, next);
+    await this.storage?.update(WATCHLIST_INIT_KEY, true);
+    this.slog(`watchlist: batch +${adds.length}/-${removes.length} (${before.length} -> ${next.length})`);
+    this.post({ kind: "live-watchlist", names: next });
+    if (removes.length > 0) {
+      this.post({ kind: "live-watchlist-note", summary: `${removes.join(", ")} を除外しました` });
+    }
     await this.restart();
   }
   /** Remove a variable from the watchlist, then restart the session. */
@@ -1601,6 +1695,12 @@ export class LivePanelProvider {
     if (this.lastUnresolved.length > 0) {
       void target.postMessage({ kind: "live-unresolved", names: this.lastUnresolved });
     }
+    void target.postMessage({
+      kind: "live-status",
+      state: this.liveState,
+      text: this.lastStatusText,
+      ...(this.lastStatusDetail === undefined ? {} : { detail: this.lastStatusDetail }),
+    });
   }
   /**
    * Register the single Live->Graph forwarding sink (activate only).
@@ -1621,15 +1721,15 @@ export class LivePanelProvider {
    * that is missing or not the frozen schema.
    */
   private async exportCsv(): Promise<void> {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    if (folder === undefined) {
+    const baseUri = exportDirUri();
+    if (baseUri === undefined) {
       void vscode.window.showErrorMessage("ワークスペースが開かれていません: CSV を書き出せません");
       return;
     }
-    const uri = vscode.Uri.joinPath(folder.uri, "live.csv");
+    const uri = vscode.Uri.joinPath(baseUri, "live.csv");
     const copied = this.csvPath === ""
       ? undefined
-      : await copyCsvToFile(this.csvPath, join(folder.uri.fsPath, "live.csv"));
+      : await copyCsvToFile(this.csvPath, join(baseUri.fsPath, "live.csv"));
     if (copied?.ok === true) {
       const how = `${copied.rows} rows (${this.csvPath})`;
       this.channel.appendLine(`[live] CSV exported: ${uri.fsPath} (${how}, schema timestamp,address,name,value)`);
@@ -1760,6 +1860,7 @@ export class LivePanelProvider {
     // shows the decoded current value beside the new one (README 149/207). The
     // motor-drive warning is the CLI's own predicate and constant, so both
     // front ends warn identically instead of each inventing a wording.
+    const resBefore = this.resolution;
     const choice = await vscode.window.showWarningMessage(
       `${isMotorDrivePath(name) ? `${MOTOR_DRIVE_WARNING}\n\n` : ""}` +
       `${name}@${sym.address} (${sym.size} バイト) に書き込みます\n` +
@@ -1769,6 +1870,12 @@ export class LivePanelProvider {
       "書き込む",
     );
     const confirmed = choice === "書き込む";
+    if (confirmed && this.resolution !== resBefore) {
+      const reason = "書き込み拒否: 確認中に ELF が更新されました (再試行してください)";
+      this.channel.appendLine(`[live-write] ${stamp} REFUSED(${reason}) ${name}`);
+      done(reason, false);
+      return;
+    }
     // decideWrite is pure (no side effects — verdict + audit string only), so
     // the answer is the ONLY thing that separates a write from a refusal: a
     // dismissed dialog must reach it as confirmed=false, never as a hardcoded
@@ -1792,7 +1899,12 @@ export class LivePanelProvider {
     // what was actually moved: decoded text and hex together.
     this.channel.appendLine(
       `[live-write] ${stamp} WRITE ${name}@${sym.address} size=${sym.size} value=${value} hex=${hex}`);
-    const result = await this.sendWrite(sym.address, sym.size, bits);
+    const meta = this.leafMeta.get(name);
+    const writeOpts: WriteRequestOptions | undefined =
+      encoded.bitOffset !== undefined && encoded.bitSize !== undefined
+        ? { bitOffset: encoded.bitOffset, bitSize: encoded.bitSize, ...(meta?.kind === undefined ? {} : { kind: meta.kind }) }
+        : undefined;
+    const result = await this.sendWrite(sym.address, sym.size, bits, writeOpts);
     if (result.ok) {
       const note = result.note === undefined ? "" : ` — ${result.note}`;
       this.channel.appendLine(
@@ -1823,13 +1935,13 @@ export class LivePanelProvider {
     return "(まだ値を取得していません)";
   }
   /** One write over the running sidecar's stdin, answered on its stdout. */
-  private async sendWrite(address: string, size: number, value: string): Promise<WriteResult> {
+  private async sendWrite(address: string, size: number, value: string, options?: WriteRequestOptions): Promise<WriteResult> {
     const stdin = this.child?.stdin;
     if (stdin === undefined || stdin === null || stdin.destroyed) {
       return { id: "", ok: false, error: "no live session (start 監視開始 first)" };
     }
     const { id, done: answer } = this.pendingWrites.expect();
-    const line = buildWriteRequest(id, address, size, value, address, size);
+    const line = buildWriteRequest(id, address, size, value, address, size, options);
     await new Promise<void>((resolve, reject) => {
       stdin.write(`${line}\n`, (err) => (err === null || err === undefined ? resolve() : reject(err)));
     }).catch((err: unknown) => {
@@ -1863,17 +1975,18 @@ export class GraphPanelProvider {
    * shipped unmounted and `stm32ext.showGraph` merely focused the sidebar.
    * `activate` creates the panel and calls this.
    */
+  private msgDisp: vscode.Disposable | undefined;
   mount(webview: vscode.Webview): void {
+    this.msgDisp?.dispose();
     this.postTarget = webview;
-    // enableCommandUris: the panel's CSV/link affordances are command: URIs.
-    webview.options = { enableScripts: true, enableCommandUris: true };
+    webview.options = { enableScripts: true, enableCommandUris: false };
     // The graph document is built exactly once, here. Re-assigning it would
     // wipe the canvas and the plot buffer.
     webview.html = graphPanelHtml(this.selected);
     // Without this the panel's messages are dropped: `追加` updated only its
     // own legend and `CSV保存` did nothing, because handleMessage had no
     // caller. The registered sidebar view is the only other subscriber.
-    webview.onDidReceiveMessage((raw: unknown) => { this.handleMessage(raw); });
+    this.msgDisp = webview.onDidReceiveMessage((raw: unknown) => { this.handleMessage(raw); });
     this.publishSeries();
   }
   /**
@@ -1892,6 +2005,8 @@ export class GraphPanelProvider {
   unmount(webview: vscode.Webview): void {
     if (this.postTarget === webview) {
       this.postTarget = undefined;
+      this.msgDisp?.dispose();
+      this.msgDisp = undefined;
     }
   }
   private handleMessage(raw: unknown): void {
@@ -2100,19 +2215,70 @@ async function freeOwnPollForFlash(
   }
 }
 
+/**
+ * Shared flash pipeline with re-entrancy guard, conflict check, live session
+ * teardown, orphaned live_poll reclaim, and post-flash live restart.
+ */
+async function flashElfWithReclaim(
+  elfPath: string,
+  channel: vscode.OutputChannel,
+  live: LivePanelProvider | undefined,
+  scriptsDir: string | undefined,
+  report?: (phase: string, percent: number | null, busy?: boolean) => void,
+  opts?: { readonly skipConflictCheck?: boolean },
+): Promise<boolean> {
+  if (flashInFlight) {
+    void vscode.window.showWarningMessage("STM32: 書き込みが既に実行中です。完了をお待ちください。");
+    return false;
+  }
+  const checked = readSettings();
+  if (!checked.ok) {
+    void vscode.window.showErrorMessage(checked.error);
+    report?.("書き込み失敗: 設定不足 (probe / interface / resetMode)", null, false);
+    return false;
+  }
+  flashInFlight = true;
+  try {
+    if (!opts?.skipConflictCheck && await checkProbeConflict(channel, { ownPid: live?.pollPid })) {
+      report?.("書き込み中止 (プローブ競合)", null, false);
+      return false;
+    }
+    const spare = live?.pollPid;
+    const hadLive = spare !== undefined;
+    await live?.stop();
+    if (scriptsDir !== undefined && scriptsDir !== "") {
+      await freeOwnPollForFlash(channel, scriptsDir, spare);
+    }
+    const settings = flashSettingsFrom(checked.value);
+    const flashed = await runFlashOnce(
+      flashToolOf(checked.value),
+      live?.mcuTargetId ?? "",
+      settings,
+      elfPath,
+      channel,
+      report,
+    );
+    if (flashed && hadLive && live !== undefined) {
+      channel.appendLine("[flash] flash OK — restarting Live session");
+      await live.restartLive();
+    }
+    return flashed;
+  } finally {
+    flashInFlight = false;
+  }
+}
+
 async function flashElfFlow(
   channel: vscode.OutputChannel,
   live?: LivePanelProvider,
   scriptsDir?: string,
-  report?: (phase: string, percent: number | null) => void,
+  report?: (phase: string, percent: number | null, busy?: boolean) => void,
 ): Promise<void> {
   const checked = readSettings();
   if (!checked.ok) {
     void vscode.window.showErrorMessage(checked.error);
     return;
   }
-  // This window's own session is about to be stopped for the flash, so it is
-  // not a conflict; only a foreign holder is.
   if (await checkProbeConflict(channel, { ownPid: live?.pollPid })) {
     return;
   }
@@ -2123,21 +2289,7 @@ async function flashElfFlow(
   if (!elfPath) {
     return;
   }
-  // No confirm modal: the ELF picker above is the explicit user intent.
-  // Self-probe reclaim: this window's session stops here, plus orphaned
-  // own live_poll.py processes are SIGTERMed by scripts-dir marker match only.
-  const spare = live?.pollPid;
-  const hadLive = spare !== undefined;
-  await live?.stop();
-  if (scriptsDir !== undefined && scriptsDir !== "") {
-    await freeOwnPollForFlash(channel, scriptsDir, spare);
-  }
-  const settings = flashSettingsFrom(checked.value);
-  const flashed = await runFlashOnce(flashToolOf(checked.value), live?.mcuTargetId ?? "", settings, elfPath, channel, report);
-  if (flashed && hadLive && live !== undefined) {
-    channel.appendLine("[flash] flash OK — restarting Live session");
-    await live.restartLive();
-  }
+  await flashElfWithReclaim(elfPath, channel, live, scriptsDir, report, { skipConflictCheck: true });
 }
 
 /**
@@ -2154,16 +2306,16 @@ async function runFlashOnce(
   settings: Parameters<typeof runFlash>[0],
   elfPath: string,
   channel: vscode.OutputChannel,
-  report?: (phase: string, percent: number | null) => void,
+  report?: (phase: string, percent: number | null, busy?: boolean) => void,
 ): Promise<boolean> {
   if (tool === "pyocd" && mcuTarget === "") {
     channel.appendLine("[flash] MCU不明 — ビルドしてから再実行 (pyocd はターゲット ID が要ります)");
     void vscode.window.showErrorMessage("MCU が不明です。ビルドしてから再度書き込みしてください。");
-    report?.("書き込み失敗: MCU が不明です (先にビルド)", null);
+    report?.("書き込み失敗: MCU が不明です (先にビルド)", null, false);
     return false;
   }
   const runOnce = async (): Promise<"ok" | "retry" | "done"> => {
-    report?.("書き込み中 (verify 付き)…", null);
+    report?.("書き込み中 (verify 付き)…", null, true);
     const result = tool === "pyocd"
       ? await runPyocdFlash(mcuTarget, settings, { elfPath, confirmed: true })
       : await runFlash(settings, { elfPath, confirmed: true });
@@ -2173,16 +2325,16 @@ async function runFlashOnce(
     }
     channel.appendLine(`[flash] ${result.message}`);
     if (result.ok) {
-      report?.("書き込み成功 (verify OK)", 100);
+      report?.("書き込み成功 (verify OK)", 100, false);
       void vscode.window.showInformationMessage("STM32 flash + verify OK.");
       return "ok";
     }
     if (result.retryable) {
-      report?.(`書き込み失敗 (再試行できます): ${result.message}`, null);
+      report?.(`書き込み失敗 (再試行できます): ${result.message}`, null, false);
       const retry = await vscode.window.showErrorMessage(result.message, "Retry once");
       return retry === "Retry once" ? "retry" : "done";
     }
-    report?.(`書き込み失敗: ${result.message}`, null);
+    report?.(`書き込み失敗: ${result.message}`, null, false);
     void vscode.window.showErrorMessage(result.message);
     return "done";
   };
@@ -2203,7 +2355,7 @@ async function buildAndFlashFlow(
   collection: vscode.DiagnosticCollection,
   live: LivePanelProvider | undefined,
   scriptsDir: string,
-  report?: (phase: string, percent: number | null) => void,
+  report?: (phase: string, percent: number | null, busy?: boolean) => void,
 ): Promise<void> {
   const checked = readSettings();
   if (!checked.ok) {
@@ -2217,21 +2369,7 @@ async function buildAndFlashFlow(
   if (elfPath === undefined) {
     return;
   }
-  // No confirm modal: a successful build is the explicit user intent.
-  // Self-probe reclaim AFTER the build: buildProjectFlow re-resolved the ELF
-  // and restarted Live above, so stop this window's session now
-  // + SIGTERM orphaned own live_poll.py by marker.
-  const spare = live?.pollPid;
-  const hadLive = spare !== undefined;
-  await live?.stop();
-  await freeOwnPollForFlash(channel, scriptsDir, spare);
-  const flashed = await runFlashOnce(
-    flashToolOf(checked.value), live?.mcuTargetId ?? "",
-    flashSettingsFrom(checked.value), elfPath, channel, report);
-  if (flashed && hadLive && live !== undefined) {
-    channel.appendLine("[flash] flash OK — restarting Live session");
-    await live.restartLive();
-  }
+  await flashElfWithReclaim(elfPath, channel, live, scriptsDir, report, { skipConflictCheck: true });
 }
 
 /**
@@ -2372,6 +2510,25 @@ async function buildProjectFlow(
   live?: LivePanelProvider,
   scriptsDir?: string,
 ): Promise<string | undefined> {
+  if (buildInFlight) {
+    void vscode.window.showWarningMessage("STM32: ビルドが既に実行中です。完了をお待ちください。");
+    return undefined;
+  }
+  buildInFlight = true;
+  try {
+    return await buildProjectFlowInner(channel, panel, collection, live, scriptsDir);
+  } finally {
+    buildInFlight = false;
+  }
+}
+
+async function buildProjectFlowInner(
+  channel: vscode.OutputChannel,
+  panel: BuildPanelProvider,
+  collection: vscode.DiagnosticCollection,
+  live?: LivePanelProvider,
+  scriptsDir?: string,
+): Promise<string | undefined> {
   const projectRoot = await chooseProject();
   if (projectRoot === undefined) {
     return undefined;
@@ -2480,7 +2637,7 @@ function firstError(diagnostics: readonly GccDiagnostic[]): string {
   if (first === undefined) {
     return "";
   }
-  const where = first.file.split("/").pop() ?? first.file;
+  const where = basename(first.file);
   return `${where}:${first.line} ${first.message}`;
 }
 
@@ -2515,7 +2672,7 @@ export async function restoreLiveAfterReload(
     if (persisted === undefined || !existsSync(persisted.elfPath)) {
       return;
     }
-    await reresolveLive(channel, live, scriptsDir, persisted.elfPath, persisted.mcu);
+    await reresolveLive(channel, live, scriptsDir, persisted.elfPath, persisted.mcu, { autoStart: false });
   } catch {
     /* restore is best-effort; reresolveLive already logs its own failures */
   }
@@ -2527,6 +2684,7 @@ async function reresolveLive(
   scriptsDir: string | undefined,
   elfPath: string,
   mcu: string,
+  opts?: { readonly autoStart?: boolean },
 ): Promise<void> {
   if (live === undefined || scriptsDir === undefined) {
     return;
@@ -2551,7 +2709,7 @@ async function reresolveLive(
       ["--all-members", "--catalog"],
     );
     const roots = parseCatalogRoots(catalogStdout);
-    live.setResolution(res, mcu, roots);
+    live.setResolution(res, mcu, roots, opts);
     channel.appendLine(`[live] resolved ${res.symbols.length} symbols from ${elfPath} (${res.backend}, base=${res.base})`);
     if (roots === undefined) {
       channel.appendLine("[live] no catalog in resolution (resolver without --catalog?); variable picker falls back to the type tree");
@@ -2575,7 +2733,8 @@ async function reresolveLive(
  * were destroyed dozens of times a second.
  */
 class SidebarProvider implements vscode.WebviewViewProvider {
-  private view?: vscode.WebviewView;
+  private view: vscode.WebviewView | undefined;
+  private viewDisposables: vscode.Disposable[] = [];
   private flashProgress = "";
   private flashResult = "";
   private liveDrop = "";
@@ -2593,6 +2752,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     },
   ) {}
   resolveWebviewView(view: vscode.WebviewView): void {
+    for (const d of this.viewDisposables) {
+      d.dispose();
+    }
+    this.viewDisposables = [];
     this.view = view;
     // enableCommandUris: the sidebar links to the graph panel, the build
     // diagnostics and the output channel with command: URIs.
@@ -2602,16 +2765,27 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     // Every re-resolve hands over a NEW webview: without this the build
     // panel's target Set (and the single-slot live/graph targets) keeps
     // posting to dead views. WebviewView fires onDidDispose on replace.
-    view.onDidDispose(() => {
-      this.deps.buildPanel.removePostTarget(view.webview);
-      this.deps.livePanel.removePostTarget(view.webview);
-      this.deps.graphPanel.removeSidebarTarget(view.webview);
-    });
+    this.viewDisposables.push(
+      view.onDidDispose(() => {
+        if (this.view === view) {
+          this.view = undefined;
+        }
+        this.deps.buildPanel.removePostTarget(view.webview);
+        this.deps.livePanel.removePostTarget(view.webview);
+        this.deps.graphPanel.removeSidebarTarget(view.webview);
+        for (const d of this.viewDisposables) {
+          d.dispose();
+        }
+        this.viewDisposables = [];
+      }),
+    );
     this.deps.buildPanel.setSettledHandler(() => { this.pushState(); });
     this.deps.livePanel.setLogSink((line) => { this.appendLog(line); });
     this.deps.graphPanel.setSidebarTarget(view.webview);
     this.deps.livePanel.setDropSink((summary) => { this.liveDrop = summary; });
-    view.webview.onDidReceiveMessage((raw: unknown) => { void this.onMessage(raw); });
+    this.viewDisposables.push(
+      view.webview.onDidReceiveMessage((raw: unknown) => { void this.onMessage(raw); }),
+    );
     // The one and only HTML assignment in the product.
     // The font size is read here rather than through readSettings(): that
     // function is a required-settings gate that blocks every operation, and
@@ -2631,17 +2805,22 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
     switch (msg.kind) {
-      case "project-select":
+      case "project-select": {
+        const prev = getSelectedDir();
         // D-9: the row carries the directory it represents; ignoring it made
         // the click open a picker over every project instead of selecting.
-        setSelectedDir(msg.dir !== "" ? msg.dir : undefined);
+        persistSelectedDir(msg.dir !== "" ? msg.dir : undefined);
         if (msg.dir === "") {
           await chooseProject(true);
         }
+        if (prev !== getSelectedDir()) {
+          await this.deps.livePanel.stop();
+        }
         this.pushState();
         return;
+      }
       case "project-refresh":
-        setSelectedDir(undefined);
+        persistSelectedDir(undefined);
         this.pushState();
         return;
       case "build-run":
@@ -2721,10 +2900,18 @@ class SidebarProvider implements vscode.WebviewViewProvider {
    * machine state the webview keys its "reveal 再試行" off: it starts with
    * `書き込み失敗:` exactly when a retry is worth offering.
    */
-  setFlashPhase(phase: string, percent: number | null): void {
+  setFlashPhase(phase: string, percent: number | null, busy?: boolean): void {
     this.flashProgress = phase;
-    this.flashResult = phase.startsWith("書き込み失敗") ? phase : "";
-    this.post({ kind: "flash-progress", phase, percent });
+    this.flashResult = "";
+    this.post({ kind: "flash-progress", phase, percent, ...(busy === undefined ? {} : { busy }) });
+    this.pushState();
+  }
+  /** Dynamically update sidebar font size without reloading the window. */
+  setUiFontPx(fontPx: number): void {
+    this.post({ kind: "ui-font", fontPx });
+  }
+  /** Re-push sidebar state after external changes (workspace folders, project picker). */
+  refresh(): void {
     this.pushState();
   }
   /** One log line, as a delta. No DOM is touched. */
@@ -2765,6 +2952,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       flashResult: this.flashResult,
       liveHz: checked.ok ? checked.value.pollHz : 100,
       liveConnected: lp.connected,
+      liveState: lp.liveState,
       liveSource: lp.elfPath,
       liveDrop: this.liveDrop,
       unresolved: lp.unresolved,
@@ -2784,12 +2972,12 @@ async function writeGraphCsv(channel: vscode.OutputChannel, rows: readonly LiveS
     void vscode.window.showWarningMessage("グラフの記録がありません — 変数を追加してしばらく監視してください");
     return;
   }
-  const folder = vscode.workspace.workspaceFolders?.[0];
-  if (folder === undefined) {
+  const baseUri = exportDirUri();
+  if (baseUri === undefined) {
     void vscode.window.showErrorMessage("ワークスペースが開かれていません: グラフ CSV を書き出せません");
     return;
   }
-  const uri = vscode.Uri.joinPath(folder.uri, "stm32-graph.csv");
+  const uri = vscode.Uri.joinPath(baseUri, "stm32-graph.csv");
   await vscode.workspace.fs.writeFile(uri, Buffer.from(formatCsv(rows), "utf8"));
   channel.appendLine(`[graph] CSV exported: ${uri.fsPath} (${rows.length} rows, schema timestamp,address,name,value)`);
   void vscode.window.showInformationMessage(`グラフ CSV を保存しました: ${uri.fsPath} (${rows.length} 行)`);
@@ -2941,10 +3129,17 @@ export function firstRunMessage(blockers: readonly ToolRequirement[]): string {
 /** STM32: 診断 — ツールチェーン・設定・競合をまとめて点検します。 */
 async function diagnose(channel: vscode.OutputChannel): Promise<void> {
   channel.appendLine("[diagnose] STM32 environment check");
-  const tools = describeMissingTools(TOOL_REQUIREMENTS, toolInstalledSync);
+  const pyelftoolsOk = await importProbe(
+    (bin, args, timeoutMs) => spawnCli(bin, args, timeoutMs),
+    sidecarPythonNow(),
+    "elftools",
+  );
+  const foundTool = (name: string): boolean =>
+    name === "pyelftools" ? pyelftoolsOk : toolInstalledSync(name);
+  const tools = describeMissingTools(TOOL_REQUIREMENTS, foundTool);
   channel.appendLine(`[diagnose] ${tools.summary}`);
   for (const r of TOOL_REQUIREMENTS) {
-    channel.appendLine(`[diagnose]   ${toolInstalledSync(r.name) ? "OK  " : "MISS"} ${r.name} (${r.needed})`);
+    channel.appendLine(`[diagnose]   ${foundTool(r.name) ? "OK  " : "MISS"} ${r.name} (${r.needed})`);
   }
   if (tools.install !== "") {
     channel.appendLine("[diagnose] 導入方法:");
@@ -2999,6 +3194,12 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(channel);
   const buildPanel = new BuildPanelProvider();
   const livePanel = new LivePanelProvider(channel);
+  activeLivePanel = livePanel;
+  extensionStorage = context.workspaceState;
+  const savedProject = context.workspaceState.get<string>(SELECTED_PROJECT_KEY);
+  if (typeof savedProject === "string" && savedProject !== "" && currentProjects().some((p) => p.dir === savedProject)) {
+    setSelectedDir(savedProject);
+  }
   const graphPanel = new GraphPanelProvider();
   const buildDiags = vscode.languages.createDiagnosticCollection("stm32ext-build");
   context.subscriptions.push(buildDiags);
@@ -3025,13 +3226,7 @@ export function activate(context: vscode.ExtensionContext): void {
     buildProjectFlow(channel, buildPanel, buildDiags, livePanel, scriptsDir);
   const doBuildFlash = (): Promise<void> =>
     buildAndFlashFlow(channel, buildPanel, buildDiags, livePanel, scriptsDir,
-      (phase, percent) => { sidebar.setFlashPhase(phase, percent); });
-  const flashConfig = (): { tool: FlashTool; settings: FlashSettings } | undefined => {
-    const checked = readSettings();
-    return checked.ok
-      ? { tool: flashToolOf(checked.value), settings: flashSettingsFrom(checked.value) }
-      : undefined;
-  };
+      (phase, percent, busy) => { sidebar.setFlashPhase(phase, percent, busy); });
   const sidebar = new SidebarProvider({
     buildPanel,
     livePanel,
@@ -3039,16 +3234,13 @@ export function activate(context: vscode.ExtensionContext): void {
     doBuild,
     doBuildFlash,
     doFlash: async (elfPath: string): Promise<void> => {
-      const cfgFlash = flashConfig();
-      if (cfgFlash === undefined) {
-        sidebar.setFlashPhase("設定不足: probe / interface / resetMode を設定してください", null);
-        return;
-      }
-      // runFlashOnce reports running / OK / failed on its own, so there is no
-      // second summary line here to overwrite it with.
-      await runFlashOnce(
-        cfgFlash.tool, livePanel.mcuTargetId, cfgFlash.settings, elfPath, channel,
-        (phase, percent) => { sidebar.setFlashPhase(phase, percent); });
+      await flashElfWithReclaim(
+        elfPath,
+        channel,
+        livePanel,
+        scriptsDir,
+        (phase, percent, busy) => { sidebar.setFlashPhase(phase, percent, busy); },
+      );
     },
     liveStart: () => livePanel.restartLive(),
     // The sidebar's 追加 asks for the same QuickPick the graph panel's does, so
@@ -3074,12 +3266,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // where the `Errno 16 Resource busy` USB claim race comes from.
   const watchBatcher = new WatchBatcher({
     sink: (add, remove) => {
-      if (add.length > 0) {
-        void livePanel.handleLiveAction("add-names", add.join(","));
-      }
-      if (remove.length > 0) {
-        void livePanel.handleLiveAction("remove-names", remove.join(","));
-      }
+      void livePanel.updateWatchlist(add, remove);
     },
   });
   context.subscriptions.push(new vscode.Disposable(() => { watchBatcher.dispose(); }));
@@ -3126,7 +3313,7 @@ export function activate(context: vscode.ExtensionContext): void {
       GRAPH_PANEL_VIEW_TYPE,
       GRAPH_PANEL_TITLE,
       { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-      { enableScripts: true, enableCommandUris: true, retainContextWhenHidden: true },
+      { enableScripts: true, enableCommandUris: false, retainContextWhenHidden: true },
     );
     graphWebviewPanel = panel;
     // The document is assigned once, inside graphPanel.mount().
@@ -3145,7 +3332,8 @@ export function activate(context: vscode.ExtensionContext): void {
     // A panel opened mid-session would otherwise start blank: replay the tail
     // of the archive so traces are on screen before the next batch arrives.
     graphPanel.replayArchive();
-    panel.onDidDispose(() => {
+    const disposeDisp = panel.onDidDispose(() => {
+      disposeDisp.dispose();
       graphPanel.unmount(panel.webview);
       livePanel.removeTypeTarget(panel.webview);
       if (graphWebviewPanel === panel) {
@@ -3217,7 +3405,7 @@ export function activate(context: vscode.ExtensionContext): void {
       VARIABLE_PANEL_VIEW_TYPE,
       VARIABLE_PANEL_TITLE,
       { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-      { enableScripts: true, enableCommandUris: true, retainContextWhenHidden: true },
+      { enableScripts: true, enableCommandUris: false, retainContextWhenHidden: true },
     );
     variableWebviewPanel = panel;
     // A rowless table has nothing to paint, and the watchlist is the table's
@@ -3225,7 +3413,7 @@ export function activate(context: vscode.ExtensionContext): void {
     mountVariablePanel(panel.webview);
     livePanel.addTypeTarget(panel.webview);
     livePanel.replayTo(panel.webview);
-    panel.webview.onDidReceiveMessage((raw: unknown) => {
+    const msgDisp = panel.webview.onDidReceiveMessage((raw: unknown) => {
       const msg = parseVariablePanelMessage(raw);
       if (msg === null) {
         return;
@@ -3250,7 +3438,9 @@ export function activate(context: vscode.ExtensionContext): void {
         void livePanel.handleLiveAction("write", msg.name, msg.value);
       }
     });
-    panel.onDidDispose(() => {
+    const disposeDisp = panel.onDidDispose(() => {
+      msgDisp.dispose();
+      disposeDisp.dispose();
       unmountVariablePanel(panel.webview);
       livePanel.removeTypeTarget(panel.webview);
       if (variableWebviewPanel === panel) {
@@ -3268,15 +3458,17 @@ export function activate(context: vscode.ExtensionContext): void {
       BUILD_PANEL_VIEW_TYPE,
       BUILD_PANEL_TITLE,
       { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-      { enableScripts: true, enableCommandUris: true, retainContextWhenHidden: true },
+      { enableScripts: true, enableCommandUris: ["stm32ext.openBuildDiag"], retainContextWhenHidden: true },
     );
     buildWebviewPanel = panel;
     mountBuildPanel(panel.webview, { state: buildPanel.snapshot() });
     buildPanel.setPostTarget(panel.webview);
-    panel.webview.onDidReceiveMessage((raw: unknown) => {
+    const msgDisp = panel.webview.onDidReceiveMessage((raw: unknown) => {
       void sidebar.onBuildTabMessage(raw);
     });
-    panel.onDidDispose(() => {
+    const disposeDisp = panel.onDidDispose(() => {
+      msgDisp.dispose();
+      disposeDisp.dispose();
       unmountBuildPanel(panel.webview);
       buildPanel.removePostTarget(panel.webview);
       if (buildWebviewPanel === panel) {
@@ -3284,6 +3476,35 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     });
   };
+  context.subscriptions.push(new vscode.Disposable(() => {
+    graphWebviewPanel?.dispose();
+    variableWebviewPanel?.dispose();
+    buildWebviewPanel?.dispose();
+  }));
+  if (typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        sourceScanCache.clear();
+        const projects = currentProjects();
+        const cur = getSelectedDir();
+        if (cur !== undefined && !projects.some((p) => p.dir === cur)) {
+          persistSelectedDir(projects.length === 1 ? projects[0]?.dir : undefined);
+          void livePanel.stop();
+        }
+        sidebar.refresh();
+      }),
+    );
+  }
+  if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("stm32ext.uiFontPx")) {
+          const px = vscode.workspace.getConfiguration("stm32ext").get<number>("uiFontPx", 15);
+          sidebar.setUiFontPx(px);
+        }
+      }),
+    );
+  }
   for (const cmd of [
     "stm32ext.showProject", "stm32ext.showFlash",
     "stm32ext.showLog",
@@ -3338,22 +3559,30 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.flash", () =>
       flashElfFlow(channel, livePanel, scriptsDir,
-        (phase, percent) => { sidebar.setFlashPhase(phase, percent); })),
+        (phase, percent, busy) => { sidebar.setFlashPhase(phase, percent, busy); })),
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.build", () =>
-      buildProjectFlow(channel, buildPanel, buildDiags, livePanel, join(context.extensionPath, "scripts"))),
+      buildProjectFlow(channel, buildPanel, buildDiags, livePanel, scriptsDir)),
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.buildAndFlash", () =>
       buildAndFlashFlow(channel, buildPanel, buildDiags, livePanel, scriptsDir,
-        (phase, percent) => { sidebar.setFlashPhase(phase, percent); })),
+        (phase, percent, busy) => { sidebar.setFlashPhase(phase, percent, busy); })),
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.openBuildDiag", (loc: unknown) => openBuildDiag(loc)),
   );
   context.subscriptions.push(
-    vscode.commands.registerCommand("stm32ext.selectProject", () => chooseProject(true)),
+    vscode.commands.registerCommand("stm32ext.selectProject", async () => {
+      const prev = getSelectedDir();
+      const chosen = await chooseProject(true);
+      if (chosen !== undefined && chosen !== prev) {
+        await livePanel.stop();
+      }
+      sidebar.refresh();
+      return chosen;
+    }),
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.diagnose", () => diagnose(channel)),
@@ -3462,15 +3691,15 @@ async function runSetup(
   // just installed because the venv's bin directory is now in its search path.
   setVenvDir(venvDir);
   const still = describeMissingTools(TOOL_REQUIREMENTS, toolInstalledSync);
-  const stillElftools = await importProbe(
+  const stillElftoolsMissing = !(await importProbe(
     run,
-    venvPython(venvDir),
+    sidecarPythonNow(),
     "elftools",
-  );
+  ));
   const left = still.missing.filter((m) => m.required);
   const leftNames = [
     ...left.map((m) => m.name),
-    ...(stillElftools ? ["pyelftools"] : []),
+    ...(stillElftoolsMissing ? ["pyelftools"] : []),
   ];
   if (leftNames.length > 0) {
     channel.appendLine(`[setup] 自動導入後も不足: ${leftNames.join(", ")}`);
@@ -3500,4 +3729,7 @@ async function importProbe(
   }
 }
 
-export function deactivate(): void {}
+export async function deactivate(): Promise<void> {
+  await activeLivePanel?.stop();
+  activeLivePanel = undefined;
+}

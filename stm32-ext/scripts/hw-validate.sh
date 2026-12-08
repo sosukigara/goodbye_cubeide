@@ -16,17 +16,16 @@
 #      drop-rate < 1% and CSV schema `timestamp,address,name,value`.
 #
 # USAGE:
-#   ./scripts/hw-validate.sh [--fw <unit_omni3 dir>] [--yes] [--skip-flash]
-#     --fw: firmware project dir (default: the read-only reference tree —
-#           used READ-ONLY as parser input; nothing is ever written there).
+#   ./scripts/hw-validate.sh --fw <firmware dir> [--yes] [--skip-flash]
+#     --fw: firmware project dir (or set $STM32_FW_DIR — used READ-ONLY as
+#           parser input; nothing is ever written there).
 #     --yes: skip the pre-flash confirmation prompt (CI only).
 #     --skip-flash: live-only run (board already flashed with the same ELF).
 #
 # EXIT CODES: 0 all green; 1 prereq/build/resolve failure; 2 flash failure;
 #   3 probe/live failure; 4 drop-budget or CSV-schema failure.
 set -u
-FW_DEFAULT="/home/so/robocon_ubuntu/NHK2026/nhk-2026-b-ros-android-controller/main/unit_omni3"
-FW="$FW_DEFAULT"
+FW="${STM32_FW_DIR:-}"
 YES=0
 SKIP_FLASH=0
 while [ $# -gt 0 ]; do
@@ -34,16 +33,20 @@ while [ $# -gt 0 ]; do
     --fw) [ $# -ge 2 ] || { echo "hw-validate: --fw needs a directory" >&2; exit 1; }; FW="$2"; shift 2 ;;
     --yes) YES=1; shift ;;
     --skip-flash) SKIP_FLASH=1; shift ;;
-    -h|--help) sed -n '1,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '1,26p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 1 ;;
   esac
 done
 
+fail() { echo "hw-validate: $*" >&2; exit "${2:-1}"; }
+[ -n "$FW" ] || fail "missing firmware directory: pass --fw <dir> or set STM32_FW_DIR" 1
+
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$HERE/build-ext"
-RES_JSON="/tmp/stm32ext-hw-resolve.json"
-CSV_OUT="/tmp/stm32ext-hw-live.csv"
-fail() { echo "hw-validate: $*" >&2; exit "${2:-1}"; }
+TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/stm32ext-hw.XXXXXX")" || fail "mktemp failed" 1
+trap 'rm -rf "$TMPDIR_RUN"' EXIT
+RES_JSON="$TMPDIR_RUN/resolve.json"
+CSV_OUT="$TMPDIR_RUN/live.csv"
 
 echo "== [1/5] prerequisites =="
 for t in STM32_Programmer_CLI pyocd arm-none-eabi-gcc arm-none-eabi-nm arm-none-eabi-readelf ninja python3; do
@@ -64,7 +67,8 @@ echo "  elf: $ELF"
 echo "== [3/5] ELF resolve =="
 python3 "$HERE/scripts/elf_resolve.py" "$ELF" --json > "$RES_JSON" \
   || fail "elf_resolve failed (stripped? rebuild Debug -g3)" 1
-python3 -c "import json;r=json.load(open('$RES_JSON'));print('  base:',r['base'],'size:',r['size'],'symbols:',len(r['symbols']),'unresolved:',r['unresolved'])"
+python3 -c 'import json,sys;r=json.load(open(sys.argv[1]));print("  base:",r["base"],"size:",r["size"],"symbols:",len(r["symbols"]),"unresolved:",r["unresolved"])' "$RES_JSON" \
+  || fail "invalid resolution JSON from elf_resolve.py" 1
 
 if [ "$SKIP_FLASH" -eq 0 ]; then
   echo "== [4/5] FLASH + verify (destructive — needs confirmation) =="
@@ -91,10 +95,14 @@ head -1 "$CSV_OUT" | grep -qx 'timestamp,address,name,value' \
   || fail "CSV schema mismatch (expected header: timestamp,address,name,value)" 4
 # Row floor: 10Hz x 300s x <symbols> samples expected; <99% means silent data
 # loss the budget check could otherwise miss (e.g. empty watch edge cases).
-python3 - "$RES_JSON" "$CSV_OUT" <<'EOF' || exit 4
+python3 - "$RES_JSON" "$CSV_OUT" <<'EOF'
 import csv, json, sys
 res = json.load(open(sys.argv[1]))
-want = len(res.get("symbols", [])) * 10 * 300 * 0.99
+syms = res.get("symbols", [])
+if not syms:
+    print("  error: resolution has 0 symbols", file=sys.stderr)
+    sys.exit(1)
+want = len(syms) * 10 * 300 * 0.99
 with open(sys.argv[2], newline="") as f:
     rows = sum(1 for _ in f) - 1
 print(f"  csv rows: {rows} (floor: {want:.0f})")

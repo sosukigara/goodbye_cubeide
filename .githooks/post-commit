@@ -1,6 +1,9 @@
 #!/bin/sh
-# Auto-install the extension into VSCode after every commit.
-# Enabled via: git config core.hooksPath .githooks (repo root)
+# Optional maintainer hook: auto-package and install the extension into VS Code
+# after every commit.
+# Enable locally via: git config core.hooksPath .githooks
+# Skips silently in headless / CI / SSH environments where `code` is unavailable.
 set -eu
+command -v code >/dev/null 2>&1 || exit 0
 cd "$(git rev-parse --show-toplevel)/stm32-ext"
 npm run install:local --silent

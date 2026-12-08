@@ -21,6 +21,7 @@
 // inlined into a <script> block, so `${` and backticks would break the host
 // string builder and a stray `</script>` would truncate the page.
 
+import { randomBytes } from "node:crypto";
 import { NAME_PATH_JS } from "./namePath.js";
 import { EXT_VERSION } from "../version.js";
 
@@ -58,47 +59,74 @@ const MAX_POINTS = Math.max(...GRAPH_WINDOW_OPTIONS) / 1000 * POLL_HZ_MAX + PRUN
 
 const GRAPH_CSS = `<style>`
   + `html,body{height:100%}`
-  + `body{--axis-text:var(--vscode-foreground,#ccc);font-family:var(--vscode-font-family,sans-serif);font-size:var(--vscode-font-size,13px);color:var(--vscode-foreground,#ccc);margin:0;padding:16px 20px 10px;line-height:1.4;display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden}`
-  + `h1{font-size:1.1em;font-weight:700;margin:0 0 2px;padding:0 0 0 10px;border-left:3px solid var(--vscode-textLink-foreground,#3794ff);letter-spacing:.03em}`
-  + `h1 .ver{font-weight:400;font-size:.8em;opacity:.5}`
-  + `.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0 10px;padding:10px 12px;background:rgba(127,127,127,.07);border:1px solid rgba(127,127,127,.2);border-radius:10px}`
-  + `.grp{display:flex;gap:6px;align-items:center;flex-wrap:wrap}`
-  + `.lbl{font-size:.82em;font-weight:700;letter-spacing:.08em;white-space:nowrap}`
-  + `input,select,button{font:inherit;background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border:1px solid var(--vscode-input-border,rgba(128,128,128,.35));border-radius:6px;padding:4px 8px}`
-  + `button{cursor:pointer;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);border-color:transparent;transition:filter .12s ease}`
-  + `button:hover{filter:brightness(1.15)}`
-  + `button.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}`
-  + `button.active{background:var(--vscode-textLink-foreground,#3794ff);color:#fff}`
+  + `body{--axis-text:var(--vscode-foreground,#ccc);--tip-bg:var(--vscode-editorWidget-background,rgba(20,22,28,0.94));--tip-border:var(--vscode-editorWidget-border,rgba(128,128,128,0.35));--badge-bg:var(--vscode-badge-background,#0e639c);--badge-fg:var(--vscode-badge-foreground,#ffffff);--accent:var(--vscode-textLink-foreground,#3794ff);--surface:color-mix(in srgb,var(--vscode-editor-background,#1e1e1e) 92%,var(--vscode-foreground,#ccc) 8%);--surface-2:color-mix(in srgb,var(--vscode-editor-background,#1e1e1e) 86%,var(--vscode-foreground,#ccc) 14%);--line:rgba(128,128,128,.22);font-family:var(--vscode-font-family,system-ui,-apple-system,sans-serif);font-size:var(--vscode-font-size,13px);color:var(--vscode-foreground,#ccc);background:var(--vscode-editor-background,#1e1e1e);margin:0;padding:10px 14px 8px;line-height:1.35;display:flex;flex-direction:column;gap:6px;box-sizing:border-box;overflow:hidden}`
+  + `.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}`
+  + `.brand{display:flex;align-items:center;gap:8px}`
+  + `h1{font-size:1.02em;font-weight:700;margin:0;padding:0 0 0 9px;border-left:3px solid var(--accent);letter-spacing:.04em;text-transform:uppercase}`
+  + `h1 .ver{font-weight:500;font-size:.78em;opacity:.55;text-transform:none;margin-left:4px}`
+  + `.telem{display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.82em;font-variant-numeric:tabular-nums}`
+  + `.telem .dot{width:7px;height:7px;border-radius:50%;background:#6ac47c;box-shadow:0 0 6px rgba(106,196,124,.7);flex:0 0 auto}`
+  + `.telem[data-state="paused"] .dot{background:#d7ba7d;box-shadow:0 0 6px rgba(215,186,125,.6)}`
+  + `.telem[data-state="idle"] .dot{background:rgba(128,128,128,.6);box-shadow:none}`
+  + `.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 10px;background:var(--surface);border:1px solid var(--line);border-radius:10px}`
+  + `.grp{display:flex;gap:5px;align-items:center;flex-wrap:wrap}`
+  + `.sep{width:1px;height:20px;background:var(--line);margin:0 2px}`
+  + `.lbl{font-size:.76em;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}`
+  + `input,select,button{font:inherit;background:var(--vscode-input-background,#2b2d30);color:var(--vscode-input-foreground,#ccc);border:1px solid var(--vscode-input-border,var(--line));border-radius:6px;padding:4px 8px;height:27px;box-sizing:border-box}`
+  + `input[type="text"]{min-width:140px;max-width:210px;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.9em}`
+  + `button{cursor:pointer;display:inline-flex;align-items:center;gap:5px;background:var(--surface-2);color:var(--vscode-foreground,#ccc);border:1px solid var(--line);font-weight:500;font-size:.88em;padding:0 9px;transition:background .12s ease,border-color .12s ease,transform .06s ease}`
+  + `button:hover{border-color:var(--accent);filter:brightness(1.08)}`
+  + `button.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border-color:transparent}`
+  + `button.primary:hover{filter:brightness(1.12)}`
+  + `button.active{background:var(--accent);color:#fff;border-color:transparent}`
+  + `button.warn.active{background:#c87f1d;color:#fff;border-color:transparent}`
+  + `button.subtle{background:transparent;border-color:transparent}`
+  + `button.subtle:hover{background:var(--surface-2);border-color:var(--line)}`
   + `button:active{transform:translateY(1px)}`
-  + `button:focus-visible,input:focus-visible,select:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4)}`
-  + `.wrap{flex:1 1 auto;min-height:180px;position:relative;margin:2px 0 8px}`
-  + `canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block;border:1px solid rgba(127,127,127,.22);border-radius:10px;background:var(--vscode-editor-background,#1e1e1e)}`
-  + `ul.series{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}`
-  + `ul.series li{display:flex;align-items:center;gap:7px;border:1px solid rgba(127,127,127,.25);background:rgba(127,127,127,.08);border-radius:999px;padding:3px 6px 3px 10px;cursor:pointer;max-width:100%;transition:background .12s ease}`
-  + `ul.series li:hover{background:rgba(127,127,127,.16)}`
-  + `ul.series li[data-visible="false"]{opacity:.4}`
+  + `button:focus-visible,input:focus-visible,select:focus-visible{outline:1.5px solid var(--vscode-focusBorder,#007fd4);outline-offset:1px}`
+  + `kbd{font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.78em;padding:0 4px;border-radius:4px;background:rgba(128,128,128,.22);border:1px solid rgba(128,128,128,.28);line-height:1.4}`
+  + `button.active kbd{background:rgba(255,255,255,.22);border-color:rgba(255,255,255,.35);color:#fff}`
+  + `.seg{display:inline-flex;padding:2px;border-radius:7px;background:var(--vscode-editor-background,#1e1e1e);border:1px solid var(--line);gap:2px}`
+  + `.seg button{height:23px;padding:0 8px;border:none;border-radius:5px;background:transparent;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.82em;font-variant-numeric:tabular-nums}`
+  + `.seg button:hover{background:var(--surface-2)}`
+  + `.seg button.active{background:var(--accent);color:#fff}`
+  + `.sr-select{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}`
+  + `.unit-pill{margin-left:auto;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.82em;padding:2px 8px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line)}`
+  + `.unit-pill:empty{display:none}`
+  + `.wrap{flex:1 1 auto;min-height:190px;position:relative}`
+  + `canvas{position:absolute;left:0;top:0;width:100%;height:100%;box-sizing:border-box;display:block;border:1px solid var(--line);border-radius:10px;background:var(--vscode-editor-background,#1e1e1e);cursor:crosshair}`
+  + `ul.series{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:5px;max-height:74px;overflow-y:auto}`
+  + `ul.series li{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:2px 5px 2px 9px;cursor:pointer;max-width:100%;transition:background .12s ease,border-color .12s ease,opacity .12s ease}`
+  + `ul.series li:hover{background:var(--surface-2);border-color:var(--accent)}`
+  + `ul.series li[data-visible="false"]{opacity:.38}`
   + `ul.series li[data-kind="enum"]{border-style:dashed}`
-  + `ul.series li button{padding:0 7px;line-height:1.3;border-radius:999px}`
-  + `.sw{width:10px;height:10px;border-radius:3px;display:inline-block;flex:0 0 auto}`
-  + `span.nm{font-family:var(--vscode-editor-font-family,monospace);font-size:.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
-  + `table.read{width:100%;border-collapse:separate;border-spacing:0;margin-top:8px;font-size:.9em;background:rgba(127,127,127,.05);border:1px solid rgba(127,127,127,.2);border-radius:10px;overflow:hidden}`
-  + `table.read th{font-weight:700;font-size:.8em;letter-spacing:.08em;text-align:right;padding:7px 10px;background:rgba(127,127,127,.08)}`
+  + `ul.series li button{height:18px;width:18px;padding:0;justify-content:center;border:none;background:transparent;border-radius:50%;font-size:.95em;line-height:1}`
+  + `ul.series li button:hover{background:rgba(241,76,76,.22);color:var(--vscode-testing-iconFailed,#f14c4c)}`
+  + `.sw{width:9px;height:9px;border-radius:50%;display:inline-block;flex:0 0 auto}`
+  + `span.nm{font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.86em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}`
+  + `.read-wrap{max-height:28vh;overflow-y:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}`
+  + `table.read{width:100%;border-collapse:separate;border-spacing:0;font-size:.88em}`
+  + `table.read th{position:sticky;top:0;z-index:1;font-weight:700;font-size:.76em;letter-spacing:.08em;text-align:right;padding:6px 10px;background:var(--vscode-editor-background,#1e1e1e);border-bottom:1px solid var(--line)}`
   + `table.read th:first-child{text-align:left}`
-  + `table.read td{padding:5px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44%}`
-  + `table.read tbody tr:hover td,table.read tr[data-gen="1"]:hover td{background:rgba(127,127,127,.09)}`
+  + `table.read td{padding:4px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44%;border-bottom:1px solid rgba(128,128,128,.08)}`
+  + `table.read tbody tr:last-child td{border-bottom:none}`
+  + `table.read tbody tr:hover td,table.read tr[data-gen="1"]:hover td{background:var(--surface-2)}`
   + `table.read tr[data-gen="1"]{cursor:pointer;transition:opacity .12s ease}`
-  + `table.read tr[data-spotlight="true"] td{background:rgba(55,148,255,.14)}`
-  + `table.read tr[data-spotlight="dim"]{opacity:.45}`
-  + `td.n{width:auto}`
-  + `td.v{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;text-align:right;width:104px;font-weight:600}`
-  + `td.u{width:64px;text-align:right}`
-  + `.msg{min-height:1.2em;margin:2px 0;font-size:.9em}`
-  + `.err{color:var(--vscode-testing-iconFailed,#f14c4c)}`
-  + `.note{opacity:.75}`
-  + `footer{display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;font-size:.85em;opacity:.8;margin-top:4px}`
-  + `footer .stat{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums}`
-  + `footer .keys{margin-left:auto;font-family:var(--vscode-editor-font-family,monospace);font-size:.92em}`
-  + `::-webkit-scrollbar{width:10px;height:10px}`
+  + `table.read tr[data-spotlight="true"] td{background:rgba(55,148,255,.16)}`
+  + `table.read tr[data-spotlight="dim"]{opacity:.4}`
+  + `td.n{width:auto;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-weight:600}`
+  + `td.v{font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-variant-numeric:tabular-nums;text-align:right;width:92px;font-weight:500}`
+  + `td.v.curr{font-weight:700}`
+  + `td.u{width:56px;text-align:right;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.88em}`
+  + `.msgs{display:flex;gap:12px;align-items:center;min-height:0}`
+  + `.msg{margin:0;font-size:.85em}`
+  + `.msg:empty{display:none}`
+  + `.err{color:var(--vscode-testing-iconFailed,#f14c4c);font-weight:600}`
+  + `.note{opacity:.8}`
+  + `footer{display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;font-size:.82em;opacity:.8}`
+  + `footer .stat{font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-variant-numeric:tabular-nums}`
+  + `footer .keys{margin-left:auto;font-family:var(--vscode-editor-font-family,ui-monospace,monospace);font-size:.92em}`
+  + `::-webkit-scrollbar{width:8px;height:8px}`
   + `::-webkit-scrollbar-thumb{background:rgba(127,127,127,.35);border-radius:999px;border:2px solid transparent;background-clip:content-box}`
   + `::-webkit-scrollbar-track{background:transparent}`
   + `</style>`;
@@ -110,11 +138,14 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // as a template literal, so `${`/backticks can never break the builder.
   + NAME_PATH_JS
   + `const vscode = acquireVsCodeApi();`
-+ `const q = (s) => document.querySelector(s);`
-+ `const mk = (t) => document.createElement(t);`
-+ `const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));`
+  + `const q = (s) => document.querySelector(s);`
+  + `const qa = (s) => (typeof document.querySelectorAll === 'function' ? document.querySelectorAll(s) : []);`
+  + `const mk = (t) => document.createElement(t);`
+  + `const clamp = (v, lo, hi) => (v < lo ? lo : (v > hi ? hi : v));`
 
   + `const PALETTE = ['#4c9aff', '#f78166', '#c586c0', '#6ac47c', '#d7ba7d', '#9cdcfe', '#e5e510', '#ce9178', '#b5cea8', '#f44747', '#8bd5ca', '#ffea7f'];`
+  + `const PALETTE_LIGHT = ['#005fb8', '#c43e1c', '#8b2fc9', '#1e7e34', '#9a6700', '#007acc', '#806d00', '#a34a28', '#2e7d32', '#c50f1f', '#0b7285', '#9c6f00'];`
+  + `const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgb\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*\\)|rgba\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*(?:0|1|0?\\.\\d+)\\s*\\)|hsl\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}%\\s*,\\s*\\d{1,3}%\\s*\\))$/;`
   // Retention, interpolated by the host from the offered window list: the cap is
   // widest window x fastest poll rate + one prune batch, so it can never be
   // shorter than the window the user selected. prune() below also drops the
@@ -128,45 +159,109 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // One readout per host poll period. The sidecar runs at 100Hz and the host
   // tail tick is 10ms, so anything slower here hides samples that have already
   // been read. Batches inside one window coalesce into a single readout.
-+ `const READOUT_MS = 10;`
+  + `const READOUT_MS = 10;`
   + `const STALE_SLACK = 0.05;`
   + `const DEF_W = 960;`
   + `const DEF_H = 440;`
   + `const PAD = { l: 66, r: 12, t: 12, b: 26 };`
   + `const LANE_H = 20;`
   + `const GRID = 'rgba(128,128,128,0.28)';`
+  + `const GRID_MINOR = 'rgba(128,128,128,0.11)';`
   // Axis text is not a grid line. GRID at 0.28 alpha is unreadable as a digit,
   // so the labels take the page foreground: the value the token resolves to on
   // the active theme, read back from CSS because canvas fillStyle ignores
   // custom properties.
   + `let AXIS_TEXT = '#cccccc';`
+  + `let TIP_BG = 'rgba(20,22,28,0.94)';`
+  + `let TIP_BORDER = GRID;`
+  + `let BADGE_BG = '#0e639c';`
+  + `let BADGE_FG = '#ffffff';`
+  + `let IS_LIGHT = false;`
+  + `const activePalette = () => (IS_LIGHT ? PALETTE_LIGHT : PALETTE);`
+  + `function isValidColor(c) { return typeof c === 'string' && COLOR_RE.test(c.trim()); }`
   + `function resolveAxisText() {`
   + ` try {`
-  + `  if (typeof getComputedStyle !== 'function') return;`
-  + `  const cs = getComputedStyle(document.body);`
-  + `  const named = String(cs.getPropertyValue('--axis-text') || '').trim();`
-  + `  if (named !== '') { AXIS_TEXT = named; return; }`
-  + `  const fg = String(cs.color || '').trim();`
-  + `  if (fg !== '') AXIS_TEXT = fg;`
+  + `  const cls = document.body ? String(document.body.className || '') : '';`
+  + `  const nextLight = (document.body && document.body.classList && typeof document.body.classList.contains === 'function')`
+  + `   ? document.body.classList.contains('vscode-light')`
+  + `   : /(?:^|\\s)vscode-light(?:\\s|$)/.test(cls);`
+  + `  const themeChanged = nextLight !== IS_LIGHT;`
+  + `  IS_LIGHT = nextLight;`
+  + `  if (typeof getComputedStyle === 'function' && document.body) {`
+  + `   const cs = getComputedStyle(document.body);`
+  + `   const named = String(cs.getPropertyValue('--axis-text') || '').trim();`
+  + `   if (named !== '') AXIS_TEXT = named;`
+  + `   else { const fg = String(cs.color || '').trim(); if (fg !== '') AXIS_TEXT = fg; }`
+  + `   const tb = String(cs.getPropertyValue('--tip-bg') || '').trim();`
+  + `   if (tb !== '') TIP_BG = tb; else TIP_BG = IS_LIGHT ? 'rgba(248,248,250,0.96)' : 'rgba(20,22,28,0.94)';`
+  + `   const tbd = String(cs.getPropertyValue('--tip-border') || '').trim();`
+  + `   if (tbd !== '') TIP_BORDER = tbd; else TIP_BORDER = GRID;`
+  + `   const bbg = String(cs.getPropertyValue('--badge-bg') || '').trim();`
+  + `   if (bbg !== '') BADGE_BG = bbg;`
+  + `   const bfg = String(cs.getPropertyValue('--badge-fg') || '').trim();`
+  + `   if (bfg !== '') BADGE_FG = bfg;`
+  + `  } else {`
+  + `   TIP_BG = IS_LIGHT ? 'rgba(248,248,250,0.96)' : 'rgba(20,22,28,0.94)';`
+  + `  }`
+  + `  if (themeChanged) {`
+  + `   const pal = activePalette();`
+  + `   for (let i = 0; i < G.order.length; i += 1) {`
+  + `    const s = G.series.get(G.order[i]);`
+  + `    if (s && !s.customColor) s.color = pal[s.paletteIdx % pal.length];`
+  + `   }`
+  + `  }`
   + ` } catch (e) { /* keep the last good colour */ }`
   + `}`
   // DWARF carries no unit, so the unit is derived from the symbol suffix.
   + `const UNITS = [['_khz', 'kHz'], ['_hz', 'Hz'], ['_ms', 'ms'], ['_us', 'us'], ['_ns', 'ns'], ['_pct', '%'], ['_percent', '%'], ['_degc', 'degC'], ['_celsius', 'degC'], ['_temp', 'degC'], ['_volt', 'V'], ['_voltage', 'V'], ['_current', 'A'], ['_amps', 'A'], ['_rpm', 'rpm'], ['_mm', 'mm']];`
-  + `const G = { series: new Map(), order: [], types: new Map(), windowMs: __DEFAULT_WINDOW_MS__, queued: 0, readoutQueued: 0, dpr: 0, spotlight: null };`
+  + `const G = { series: new Map(), order: [], types: new Map(), windowMs: __DEFAULT_WINDOW_MS__, queued: 0, readoutQueued: 0, dpr: 0, spotlight: null, hoverSpotlight: null, nextPaletteIdx: 0 };`
   + `const canvas = q('[data-testid="graph-canvas"]');`
   + `const wrap = q('[data-testid="graph-wrap"]');`
   + `const legend = q('[data-testid="graph-selected"]');`
   + `const readout = q('[data-testid="graph-readout"]');`
+  + `const readoutBody = q('[data-testid="graph-readout-body"]') || readout;`
   + `const errBox = q('[data-testid="graph-error"]');`
-+ `const noteBox = q('[data-testid="graph-note"]');`
-+ `const unitBox = q('[data-testid="graph-y-unit"]');`
-+ `const statusBox = q('[data-testid="graph-status"]');`
-+ `const picker = q('[data-testid="graph-var-picker"]');`
+  + `const noteBox = q('[data-testid="graph-note"]');`
+  + `const unitBox = q('[data-testid="graph-y-unit"]');`
+  + `const statusBox = q('[data-testid="graph-status"]');`
+  + `const telemBox = q('[data-testid="graph-telemetry"]');`
+  + `const telemText = q('[data-testid="graph-telemetry-text"]');`
+  + `const picker = q('[data-testid="graph-var-picker"]');`
 
   + `const winSel = q('[data-testid="graph-window"]');`
+  + `const winPills = q('[data-testid="graph-window-pills"]');`
   + `const ctx = canvas ? canvas.getContext('2d') : null;`
   + `const unitOf = (name) => { const n = String(name).toLowerCase(); for (let i = 0; i < UNITS.length; i += 1) { if (n.endsWith(UNITS[i][0])) return UNITS[i][1]; } return ''; };`
   + `const kindOf = (meta) => (meta && typeof meta.kind === 'string' && meta.kind !== '' ? meta.kind : 'scalar');`
+  + `const activeSpotlight = () => (G.spotlight !== null ? G.spotlight : G.hoverSpotlight);`
+  // Fixed-capacity Float64Array ring buffer helpers: zero splice(), zero per-sample object allocations.
+  + `function rbIdx(s, i) { const idx = s.head + i; return idx >= MAX_POINTS ? idx - MAX_POINTS : idx; }`
+  + `function rbT(s, i) { return s.ts[rbIdx(s, i)]; }`
+  + `function rbV(s, i) { return s.vs[rbIdx(s, i)]; }`
+  + `function rbPush(s, t, v) {`
+  + ` if (s.len === MAX_POINTS) {`
+  + `  s.ts[s.head] = t; s.vs[s.head] = v;`
+  + `  s.head += 1; if (s.head >= MAX_POINTS) s.head = 0;`
+  + `  s.dirty = true;`
+  + ` } else {`
+  + `  const idx = rbIdx(s, s.len);`
+  + `  s.ts[idx] = t; s.vs[idx] = v;`
+  + `  s.len += 1;`
+  + ` }`
+  + `}`
+  + `function rbDrop(s, cut) {`
+  + ` if (cut <= 0) return;`
+  + ` if (cut >= s.len) {`
+  + `  s.head = 0; s.len = 0; s.mono = true; s.min = 0; s.max = 0; s.sum = 0; s.avg = 0; s.hasRange = false; s.dirty = false;`
+  + `  return;`
+  + ` }`
+  + ` s.head = (s.head + cut) % MAX_POINTS;`
+  + ` s.len -= cut;`
+  + ` s.dirty = true;`
+  + `}`
+  + `function rbClear(s) {`
+  + ` s.head = 0; s.len = 0; s.mono = true; s.min = 0; s.max = 0; s.sum = 0; s.avg = 0; s.hasRange = false; s.dirty = false; s.lastLabel = '';`
+  + `}`
   // hex string -> {plottable, v, label}. v is the number for numeric kinds and
   // the enumerator ordinal for enums (the step lane plots the ordinal).
   + `function decode(name, raw) {`
@@ -194,6 +289,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  if (kind === 'float' && size === 4) {`
   + `   F_DV.setUint32(0, parseInt(hex[1], 16) >>> 0, true);`
   + `   const f = F_DV.getFloat32(0, true);`
+  + `   if (!Number.isFinite(f)) return { plottable: false, v: 0, label: String(f) };`
   + `   return { plottable: true, v: f, label: f.toPrecision(6) };`
   + `  }`
   + ` }`
@@ -212,6 +308,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` if (kind === 'float') {`
   + `  const f = toFloat(big, size);`
   + `  if (f === null) return { plottable: false, v: 0, label: str + ' (型不明)' };`
+  + `  if (!Number.isFinite(f)) return { plottable: false, v: 0, label: String(f) };`
   + `  return { plottable: true, v: f, label: f.toPrecision(6) }; }`
   + ` if (kind === 'enum') {`
   + `  const en = (meta && Array.isArray(meta.enumerators)) ? meta.enumerators : [];`
@@ -270,24 +367,66 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` }`
   + ` return Date.parse(str);`
   + `}`
-  + `function lowerBound(pts, t) { let lo = 0, hi = pts.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid].t < t) lo = mid + 1; else hi = mid; } return lo; }`
-  + `function nearestIdx(pts, t) {`
-  + ` const idx = lowerBound(pts, t);`
-  + ` if (idx <= 0) return 0;`
-  + ` if (idx >= pts.length) return pts.length - 1;`
-  + ` return (t - pts[idx - 1].t) <= (pts[idx].t - t) ? idx - 1 : idx;`
+  + `function lowerBound(s, t) { let lo = 0, hi = s.len; while (lo < hi) { const mid = (lo + hi) >> 1; if (rbT(s, mid) < t) lo = mid + 1; else hi = mid; } return lo; }`
+  + `function nearestIdxInWindow(s, t, x0) {`
+  + ` if (s.len === 0) return -1;`
+  + ` if (s.mono) {`
+  + `  const start = lowerBound(s, x0);`
+  + `  if (start >= s.len) return -1;`
+  + `  const idx = lowerBound(s, t);`
+  + `  if (idx <= start) return start;`
+  + `  if (idx >= s.len) return s.len - 1;`
+  + `  return (t - rbT(s, idx - 1)) <= (rbT(s, idx) - t) ? idx - 1 : idx;`
+  + ` }`
+  + ` let best = -1, bestD = Infinity;`
+  + ` for (let i = 0; i < s.len; i += 1) {`
+  + `  const ptT = rbT(s, i);`
+  + `  if (ptT < x0) continue;`
+  + `  const d = Math.abs(ptT - t);`
+  + `  if (d < bestD) { bestD = d; best = i; }`
+  + ` }`
+  + ` return best;`
   + `}`
   + `function enumLabel(s, ord) {`
   + ` const en = (s.meta && Array.isArray(s.meta.enumerators)) ? s.meta.enumerators : [];`
   + ` if (ord >= 0 && ord < en.length && en[ord] && typeof en[ord].name === 'string') return en[ord].name;`
   + ` return s.lastLabel || String(ord);`
   + `}`
+  + `function computeDisplayLabels(names) {`
+  + ` const segs = names.map((n) => String(n).split('.'));`
+  + ` const depths = names.map(() => 1);`
+  + ` for (let guard = 0; guard < 16; guard += 1) {`
+  + `  const counts = Object.create(null);`
+  + `  const cur = [];`
+  + `  for (let i = 0; i < names.length; i += 1) {`
+  + `   const parts = segs[i];`
+  + `   const lbl = depths[i] >= parts.length ? names[i] : parts.slice(parts.length - depths[i]).join('.');`
+  + `   cur.push(lbl);`
+  + `   counts[lbl] = (counts[lbl] || 0) + 1;`
+  + `  }`
+  + `  let expanded = false;`
+  + `  for (let i = 0; i < names.length; i += 1) {`
+  + `   if (counts[cur[i]] > 1 && depths[i] < segs[i].length) { depths[i] += 1; expanded = true; }`
+  + `  }`
+  + `  if (!expanded) {`
+  + `   const out = new Map();`
+  + `   for (let i = 0; i < names.length; i += 1) out.set(names[i], cur[i]);`
+  + `   return out;`
+  + `  }`
+  + ` }`
+  + ` const fallback = new Map();`
+  + ` for (let i = 0; i < names.length; i += 1) fallback.set(names[i], names[i]);`
+  + ` return fallback;`
+  + `}`
   + `function seriesFor(name) {`
   + ` let s = G.series.get(name);`
   + ` if (s) return s;`
   + ` const meta = G.types.get(name) || null;`
-  + ` s = { name: name, color: PALETTE[G.order.length % PALETTE.length], visible: true, kind: kindOf(meta), meta: meta,`
-  + `  pts: [], mono: true, min: 0, max: 0, sum: 0, avg: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
+  + ` const pal = activePalette();`
+  + ` const pIdx = G.nextPaletteIdx; G.nextPaletteIdx += 1;`
+  + ` s = { name: name, label: npLastSegment(name), color: pal[pIdx % pal.length], paletteIdx: pIdx, customColor: false, visible: true, kind: kindOf(meta), meta: meta,`
+  + `  ts: new Float64Array(MAX_POINTS), vs: new Float64Array(MAX_POINTS), head: 0, len: 0, mono: true,`
+  + `  min: 0, max: 0, sum: 0, avg: 0, hasRange: false, dirty: true, lastLabel: '', row: null, li: null };`
   + ` G.series.set(name, s);`
   + ` G.order.push(name);`
   + ` return s;`
@@ -296,23 +435,30 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   // prune has invalidated it. No Math.min(...pts) spread, no per-point array.
   + `function ensureRange(s) {`
   + ` if (!s.dirty) return;`
-  + ` let lo = Infinity, hi = -Infinity, sum = 0;`
-  + ` const n = s.pts.length;`
-  + ` for (let i = 0; i < n; i += 1) { const v = s.pts[i].v; if (v < lo) lo = v; if (v > hi) hi = v; sum += v; }`
-  + ` s.hasRange = n > 0;`
+  + ` let lo = Infinity, hi = -Infinity, sum = 0, mono = true, prevT = -Infinity;`
+  + ` const n = s.len;`
+  + ` for (let i = 0; i < n; i += 1) {`
+  + `  const t = rbT(s, i);`
+  + `  if (t < prevT) mono = false;`
+  + `  prevT = t;`
+  + `  const v = rbV(s, i);`
+  + `  if (v < lo) lo = v;`
+  + `  if (v > hi) hi = v;`
+  + `  sum += v;`
+  + ` }`
+  + ` s.mono = mono;`
+  + ` s.hasRange = n > 0 && Number.isFinite(lo) && Number.isFinite(hi);`
   + ` s.min = lo; s.max = hi; s.sum = sum; s.avg = n > 0 ? sum / n : 0;`
   + ` s.dirty = false;`
   + `}`
   + `function prune(s, t) {`
-  + ` const over = s.pts.length - MAX_POINTS;`
-  + ` const stale = s.pts.length > 2 && s.pts[0].t < t - G.windowMs * (1 + STALE_SLACK);`
-  + ` if (over <= 0 && !stale) return;`
+  + ` if (s.len <= 2) return;`
+  + ` const stale = rbT(s, 0) < t - G.windowMs * (1 + STALE_SLACK);`
+  + ` if (!stale) return;`
   + ` let cut = 0;`
-  + ` if (over > 0) cut = s.pts.length - (MAX_POINTS - PRUNE_BATCH);`
-  + ` if (stale) { const i = lowerBound(s.pts, t - G.windowMs); if (i > cut) cut = i; }`
-  + ` if (cut <= 0) return;`
-  + ` s.pts.splice(0, cut);`
-  + ` s.dirty = true;`
+  + ` if (s.mono) { cut = lowerBound(s, t - G.windowMs); }`
+  + ` else { while (cut < s.len && rbT(s, cut) < t - G.windowMs) cut += 1; }`
+  + ` rbDrop(s, cut);`
   + `}`
   + `function ingest(sm) {`
   + ` if (!sm || typeof sm.name !== 'string' || sm.name === '') return;`
@@ -322,12 +468,12 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` s.lastLabel = d.label;`
   + ` const t = parseTs(sm.timestamp);`
   + ` if (!d.plottable && s.kind !== 'enum') return;`
-  + ` if (!(t > 0)) return;`
-  + ` if (s.pts.length > 0 && t < s.pts[s.pts.length - 1].t) s.mono = false;`
-  + ` s.pts.push({ t: t, v: d.v });`
+  + ` if (!(t > 0) || !Number.isFinite(d.v)) return;`
+  + ` if (s.len > 0 && t < rbT(s, s.len - 1)) s.mono = false;`
+  + ` rbPush(s, t, d.v);`
   + ` if (!s.dirty) {`
   + `  if (!s.hasRange) { s.min = d.v; s.max = d.v; s.sum = d.v; s.avg = d.v; s.hasRange = true; }`
-  + `  else { if (d.v < s.min) s.min = d.v; if (d.v > s.max) s.max = d.v; s.sum += d.v; s.avg = s.sum / s.pts.length; }`
+  + `  else { if (d.v < s.min) s.min = d.v; if (d.v > s.max) s.max = d.v; s.sum += d.v; s.avg = s.sum / s.len; }`
   + ` }`
   + ` prune(s, t);`
   + `}`
@@ -347,9 +493,20 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `function fmtTick(v, step) { const d = decimalsOf(step); return (Math.abs(v) < step * 1e-9 ? 0 : v).toFixed(d); }`
   // Readout precision follows the data (D10), not the axis step: a float shows
   // 6 significant digits, an integer stays an integer.
-  + `const fmtValue = (v, kind) => (kind === 'float' ? v.toPrecision(6) : (Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6)))));`
+  + `const fmtValue = (v, kind) => (!Number.isFinite(v) ? String(v) : (kind === 'float' ? v.toPrecision(6) : (Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(6))))));`
+  + `function estimateHz(vis) {`
+  + ` for (let i = 0; i < vis.length; i += 1) {`
+  + `  const s = vis[i];`
+  + `  if (s.len >= 2) {`
+  + `   const dt = rbT(s, s.len - 1) - rbT(s, 0);`
+  + `   if (dt > 0) return Math.round(((s.len - 1) * 1000) / dt);`
+  + `  }`
+  + ` }`
+  + ` return 0;`
+  + `}`
   + `function syncCanvas() {`
   + ` const r = (typeof canvas.getBoundingClientRect === 'function') ? canvas.getBoundingClientRect() : null;`
+  + ` if (r && (r.width === 0 || r.height === 0)) return null;`
   + ` const w = Math.max(120, Math.floor((r && r.width) ? r.width : (canvas.clientWidth || DEF_W)));`
   + ` const h = Math.max(120, Math.floor((r && r.height) ? r.height : (canvas.clientHeight || DEF_H)));`
   + ` const d = (typeof devicePixelRatio === 'number' && devicePixelRatio > 0) ? devicePixelRatio : 1;`
@@ -361,8 +518,9 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` return { w: w, h: h };`
   + `}`
   + `function draw() {`
-  + ` if (!ctx) return;`
+  + ` if (!ctx || document.hidden) return;`
   + ` const size = syncCanvas();`
+  + ` if (!size) return;`
   + ` const W = size.w, H = size.h;`
   + ` ctx.clearRect(0, 0, W, H);`
   + ` const vis = visible();`
@@ -377,21 +535,21 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` for (let i = 0; i < vis.length; i += 1) {`
   + `  const s = vis[i];`
   + `  if (s.kind !== 'enum') { ensureRange(s); if (s.hasRange) { if (s.min < lo) lo = s.min; if (s.max > hi) hi = s.max; } }`
-  + `  const nPts = s.pts.length;`
+  + `  const nPts = s.len;`
   + `  if (nPts > 0) {`
   + `   if (s.mono) {`
-  + `    const t0 = s.pts[0].t, t1 = s.pts[nPts - 1].t;`
+  + `    const t0 = rbT(s, 0), t1 = rbT(s, nPts - 1);`
   + `    if (t0 < xFirst) xFirst = t0; if (t1 > xLast) xLast = t1;`
   + `   } else {`
-  + `    for (let k = 0; k < nPts; k += 1) { const p = s.pts[k]; if (p.t > xLast) xLast = p.t; if (p.t < xFirst) xFirst = p.t; }`
+  + `    for (let k = 0; k < nPts; k += 1) { const ptT = rbT(s, k); if (ptT > xLast) xLast = ptT; if (ptT < xFirst) xFirst = ptT; }`
   + `   }`
   + `  }`
   + ` }`
   + ` if (!Number.isFinite(xLast)) { xLast = 0; xFirst = 0; }`
   + ` const x0 = xFirst < xLast - G.windowMs ? xLast - G.windowMs : xFirst;`
   + ` const spanX = (xLast - x0) || 1;`
-  + ` if (!Number.isFinite(lo)) { lo = 0; hi = 1; }`
-  + ` if (hi === lo) hi = lo + 1;`
+  + ` if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }`
+  + ` if (hi === lo) { const pad = Math.max(Math.abs(lo) * 0.1, 1e-6); lo -= pad; hi += pad; }`
   + ` const effLo = G.yLocked ? G.yLockMin : lo;`
   + ` const effHi = G.yLocked ? G.yLockMax : hi;`
   + ` const step = niceStep((effHi - effLo) || 1, 5);`
@@ -401,18 +559,37 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` const ySpan = (yMax - yMin) || 1;`
   + ` const yOf = (v) => plotBottom - ((v - yMin) / ySpan) * plotH;`
   + ` const xOf = (t) => plotLeft + ((t - x0) / spanX) * plotW;`
+  // Subtle minor vertical & horizontal grid subdivisions for scope readability.
+  + ` ctx.lineWidth = 1;`
+  + ` ctx.strokeStyle = GRID_MINOR;`
+  + ` for (let k = 1; k < 16; k += 1) {`
+  + `  if (k % 4 === 0) continue;`
+  + `  const mx = Math.round(plotLeft + (plotW * k) / 16) + 0.5;`
+  + `  ctx.beginPath(); ctx.moveTo(mx, plotTop); ctx.lineTo(mx, plotBottom); ctx.stroke();`
+  + ` }`
+  + ` ctx.strokeStyle = GRID;`
+  + ` for (let k = 0; k <= 4; k += 1) {`
+  + `  const gx = Math.round(plotLeft + (plotW * k) / 4) + 0.5;`
+  + `  ctx.beginPath(); ctx.moveTo(gx, plotTop); ctx.lineTo(gx, plotBottom); ctx.stroke();`
+  + ` }`
   // A CSS variable is not valid in ctx.font and would be dropped silently, so
   // the tick labels ask for a concrete monospace stack instead.
   + ` ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';`
   + ` ctx.textBaseline = 'middle';`
-  + ` ctx.lineWidth = 1;`
   + ` ctx.fillStyle = AXIS_TEXT;`
-  + ` ctx.strokeStyle = GRID;`
+  + ` ctx.textAlign = 'right';`
   + ` const first = Math.ceil(yMin / step - 1e-9) * step;`
   + ` for (let v = first, n = 0; v <= yMax + step * 1e-9 && n < 24; v += step, n += 1) {`
   + `  const y = Math.round(yOf(v)) + 0.5;`
+  + `  ctx.strokeStyle = GRID;`
   + `  ctx.beginPath(); ctx.moveTo(plotLeft, y); ctx.lineTo(plotRight, y); ctx.stroke();`
   + `  ctx.fillText(fmtTick(v, step), plotLeft - 6, y);`
+  + `  const midV = v + step * 0.5;`
+  + `  if (midV < yMax - step * 1e-9) {`
+  + `   const my = Math.round(yOf(midV)) + 0.5;`
+  + `   ctx.strokeStyle = GRID_MINOR;`
+  + `   ctx.beginPath(); ctx.moveTo(plotLeft, my); ctx.lineTo(plotRight, my); ctx.stroke();`
+  + `  }`
   + ` }`
   + ` ctx.textAlign = 'left';`
   + ` const spanSec = spanX / 1000;`
@@ -425,57 +602,70 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const y0 = Math.round(yOf(0)) + 0.5;`
   + `  ctx.save();`
   + `  ctx.strokeStyle = AXIS_TEXT;`
-  + `  ctx.globalAlpha = 0.4;`
-  + `  ctx.lineWidth = 1;`
-  + `  if (ctx.setLineDash) ctx.setLineDash([4, 4]);`
+  + `  ctx.globalAlpha = 0.55;`
+  + `  ctx.lineWidth = 1.25;`
+  + `  if (ctx.setLineDash) ctx.setLineDash([5, 4]);`
   + `  ctx.beginPath(); ctx.moveTo(plotLeft, y0); ctx.lineTo(plotRight, y0); ctx.stroke();`
   + `  ctx.restore();`
   + ` }`
+  + ` const spot = activeSpotlight();`
   + ` for (let i = 0; i < nums.length; i += 1) {`
   + `  const s = nums[i];`
-  + `  if (!s.hasRange) continue;`
-  + `  const pts = s.pts;`
-  + `  let k = lowerBound(pts, x0);`
-  + `  const count = pts.length - k;`
+  + `  if (!s.hasRange || s.len === 0) continue;`
+  + `  let k = s.mono ? lowerBound(s, x0) : 0;`
+  + `  const count = s.len - k;`
   + `  if (count < 1) continue;`
-  + `  const dimmed = G.spotlight !== null && G.spotlight !== s.name;`
-  + `  const focused = G.spotlight !== null && G.spotlight === s.name;`
+  + `  const dimmed = spot !== null && spot !== s.name;`
+  + `  const focused = spot !== null && spot === s.name;`
   + `  ctx.save();`
-  + `  if (dimmed) ctx.globalAlpha = 0.25;`
+  + `  ctx.beginPath(); ctx.rect(plotLeft, plotTop, plotW, plotH); ctx.clip();`
+  + `  if (dimmed) ctx.globalAlpha = 0.22;`
   + `  ctx.strokeStyle = s.color;`
-  + `  ctx.lineWidth = focused ? 2.25 : 1.5;`
+  + `  ctx.lineWidth = focused ? 2.4 : 1.75;`
+  + `  ctx.lineJoin = 'round';`
+  + `  ctx.lineCap = 'round';`
   + `  ctx.beginPath();`
   + `  let started = false;`
-  + `  if (count <= plotW * 2) {`
-  + `   for (; k < pts.length; k += 1) {`
-  + `    const p = pts[k];`
-  + `    const x = xOf(p.t), y = clamp(yOf(p.v), plotTop, plotBottom);`
-  + `    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);`
+  + `  let drawnPts = 0, singleX = 0, singleY = 0;`
+  + `  if (!s.mono || count <= plotW * 2) {`
+  + `   for (; k < s.len; k += 1) {`
+  + `    const ptT = rbT(s, k);`
+  + `    if (!s.mono && ptT < x0) continue;`
+  + `    const x = xOf(ptT), y = yOf(rbV(s, k));`
+  + `    if (!started) { ctx.moveTo(x, y); started = true; singleX = x; singleY = y; } else ctx.lineTo(x, y);`
+  + `    drawnPts += 1;`
   + `   }`
   + `  } else {`
   + `   const buckets = Math.max(64, Math.floor(plotW));`
   + `   const stepIdx = count / buckets;`
-  + `   const innerStep = 1;`
   + `   for (let b = 0; b < buckets; b += 1) {`
   + `    const bStart = k + Math.floor(b * stepIdx);`
-  + `    const bEnd = Math.min(pts.length, k + Math.floor((b + 1) * stepIdx));`
+  + `    const bEnd = Math.min(s.len, k + Math.floor((b + 1) * stepIdx));`
   + `    if (bStart >= bEnd) continue;`
-  + `    let minP = pts[bStart], maxP = pts[bStart];`
-  + `    for (let j = bStart + innerStep; j < bEnd; j += innerStep) {`
-  + `     const pj = pts[j];`
-  + `     if (pj.v < minP.v) minP = pj;`
-  + `     if (pj.v > maxP.v) maxP = pj;`
+  + `    let minIdx = bStart, maxIdx = bStart;`
+  + `    let minV = rbV(s, bStart), maxV = minV;`
+  + `    for (let j = bStart + 1; j < bEnd; j += 1) {`
+  + `     const vj = rbV(s, j);`
+  + `     if (vj < minV) { minV = vj; minIdx = j; }`
+  + `     if (vj > maxV) { maxV = vj; maxIdx = j; }`
   + `    }`
-  + `    const pA = minP.t <= maxP.t ? minP : maxP;`
-  + `    const pB = minP.t <= maxP.t ? maxP : minP;`
-  + `    const xA = xOf(pA.t), yA = clamp(yOf(pA.v), plotTop, plotBottom);`
+  + `    const tMin = rbT(s, minIdx), tMax = rbT(s, maxIdx);`
+  + `    const iA = tMin <= tMax ? minIdx : maxIdx;`
+  + `    const iB = tMin <= tMax ? maxIdx : minIdx;`
+  + `    const xA = xOf(rbT(s, iA)), yA = yOf(rbV(s, iA));`
   + `    if (!started) { ctx.moveTo(xA, yA); started = true; } else ctx.lineTo(xA, yA);`
-  + `    if (pB !== pA) { ctx.lineTo(xOf(pB.t), clamp(yOf(pB.v), plotTop, plotBottom)); }`
+  + `    drawnPts += 1;`
+  + `    if (iB !== iA) { ctx.lineTo(xOf(rbT(s, iB)), yOf(rbV(s, iB))); drawnPts += 1; }`
   + `   }`
-  + `   const lastP = pts[pts.length - 1];`
-  + `   if (started) ctx.lineTo(xOf(lastP.t), clamp(yOf(lastP.v), plotTop, plotBottom));`
+  + `   if (started) { const lastI = s.len - 1; ctx.lineTo(xOf(rbT(s, lastI)), yOf(rbV(s, lastI))); drawnPts += 1; }`
   + `  }`
-  + `  if (started) ctx.stroke();`
+  + `  if (started) {`
+  + `   ctx.stroke();`
+  + `   if (drawnPts === 1 && ctx.arc && ctx.fill) {`
+  + `    ctx.fillStyle = s.color;`
+  + `    ctx.beginPath(); ctx.arc(singleX, singleY, 3, 0, Math.PI * 2); ctx.fill();`
+  + `   }`
+  + `  }`
   + `  ctx.restore();`
   + ` }`
   // Enum series get their own lane under the numeric plot: a step line keyed to
@@ -489,24 +679,25 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const yOrd = (v) => (v < 0 ? bot : bot - (v / ordMax) * (bot - top));`
   + `  ctx.fillStyle = GRID;`
   + `  ctx.fillRect(plotLeft, Math.round(bot) + 0.5, plotW, 1);`
-  + `  const eDim = G.spotlight !== null && G.spotlight !== s.name;`
+  + `  const eDim = spot !== null && spot !== s.name;`
   + `  ctx.save();`
-  + `  if (eDim) ctx.globalAlpha = 0.25;`
+  + `  if (eDim) ctx.globalAlpha = 0.22;`
   + `  ctx.beginPath(); ctx.rect(plotLeft, top, plotW, bot - top); ctx.clip();`
   + `  ctx.strokeStyle = s.color;`
-  + `  ctx.lineWidth = (G.spotlight !== null && G.spotlight === s.name) ? 2.25 : 1.5;`
+  + `  ctx.lineWidth = (spot !== null && spot === s.name) ? 2.4 : 1.75;`
   + `  ctx.beginPath();`
-  + `  let py = null, started = false, lastX = 0;`
-  + `  const eStart = s.mono ? lowerBound(s.pts, x0) : 0;`
-  + `  for (let k = eStart; k < s.pts.length; k += 1) {`
-  + `   const p = s.pts[k];`
-  + `   if (p.t < x0) continue;`
-  + `   const x = xOf(p.t), y = clamp(yOrd(p.v), top, bot);`
-  + `   lastX = x;`
+  + `  let py = null, started = false;`
+  + `  const eBound = s.mono ? lowerBound(s, x0) : 0;`
+  + `  const eStart = s.mono ? Math.max(0, eBound - 1) : 0;`
+  + `  for (let k = eStart; k < s.len; k += 1) {`
+  + `   const ptT = rbT(s, k);`
+  + `   if (!s.mono && ptT < x0) continue;`
+  + `   const x = ptT < x0 ? plotLeft : xOf(ptT);`
+  + `   const y = clamp(yOrd(rbV(s, k)), top, bot);`
   + `   if (!started) { ctx.moveTo(x, y); started = true; py = y; }`
   + `   else if (y !== py) { ctx.lineTo(x, py); ctx.lineTo(x, y); py = y; }`
   + `  }`
-  + `  if (started && py !== null) { ctx.lineTo(lastX, py); ctx.stroke(); }`
+  + `  if (started && py !== null) { ctx.lineTo(plotRight, py); ctx.stroke(); }`
   + `  ctx.restore();`
   + `  ctx.textAlign = 'right';`
   + `  ctx.fillStyle = s.color;`
@@ -518,9 +709,11 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const crossBot = laneN ? (plotBottom + 6 + laneN * LANE_H - 4) : plotBottom;`
   + `  ctx.save();`
   + `  ctx.strokeStyle = AXIS_TEXT;`
-  + `  ctx.globalAlpha = 0.45;`
+  + `  ctx.globalAlpha = 0.5;`
   + `  ctx.lineWidth = 1;`
+  + `  if (ctx.setLineDash) ctx.setLineDash([3, 3]);`
   + `  ctx.beginPath(); ctx.moveTo(hx, plotTop); ctx.lineTo(hx, crossBot); ctx.stroke();`
+  + `  if (ctx.setLineDash) ctx.setLineDash([]);`
   + `  ctx.globalAlpha = 1;`
   + `  const ht = x0 + ((G.hoverX - plotLeft) / plotW) * spanX;`
   + `  const backSec = Math.max(0, (xLast - ht) / 1000);`
@@ -528,49 +721,55 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  const tipColors = [AXIS_TEXT];`
   + `  for (let i = 0; i < nums.length && tipLines.length < 12; i += 1) {`
   + `   const s = nums[i];`
-  + `   if (!s.pts.length) continue;`
-  + `   const pt = s.pts[nearestIdx(s.pts, ht)];`
-  + `   const py = clamp(yOf(pt.v), plotTop, plotBottom);`
+  + `   const ni = nearestIdxInWindow(s, ht, x0);`
+  + `   if (ni < 0) continue;`
+  + `   const ptT = rbT(s, ni), ptV = rbV(s, ni);`
+  + `   const px = xOf(ptT), py = clamp(yOf(ptV), plotTop, plotBottom);`
   + `   ctx.fillStyle = s.color;`
-  + `   if (ctx.arc) { ctx.beginPath(); ctx.arc(xOf(pt.t), py, 3, 0, Math.PI * 2); ctx.fill(); }`
-  + `   tipLines.push(s.name + ': ' + fmtValue(pt.v, s.kind) + '  (avg ' + fmtValue(s.avg, s.kind) + ', \u0394 ' + fmtValue(s.max - s.min, s.kind) + ')');`
+  + `   if (ctx.arc && ctx.fill && ptT >= x0) { ctx.beginPath(); ctx.arc(px, py, 3.5, 0, Math.PI * 2); ctx.fill(); }`
+  + `   tipLines.push(s.label + ': ' + fmtValue(ptV, s.kind) + '  (avg ' + fmtValue(s.avg, s.kind) + ', \\u0394 ' + fmtValue(s.max - s.min, s.kind) + ')');`
   + `   tipColors.push(s.color);`
   + `  }`
   + `  for (let i = 0; i < enums.length && tipLines.length < 12; i += 1) {`
   + `   const s = enums[i];`
-  + `   if (!s.pts.length) continue;`
-  + `   const pt = s.pts[nearestIdx(s.pts, ht)];`
-  + `   tipLines.push(s.name + ': ' + enumLabel(s, pt.v));`
+  + `   const ni = nearestIdxInWindow(s, ht, x0);`
+  + `   if (ni < 0) continue;`
+  + `   tipLines.push(s.label + ': ' + enumLabel(s, rbV(s, ni)));`
   + `   tipColors.push(s.color);`
   + `  }`
-  + `  const boxW = Math.min(plotW - 12, 320);`
-  + `  const boxH = tipLines.length * 15 + 10;`
-  + `  const boxX = (hx + 10 + boxW <= plotRight) ? hx + 10 : Math.max(plotLeft + 4, hx - 10 - boxW);`
-  + `  const boxY = plotTop + 6;`
-  + `  ctx.fillStyle = 'rgba(24,24,28,0.88)';`
-  + `  ctx.fillRect(boxX, boxY, boxW, boxH);`
-  + `  ctx.strokeStyle = GRID;`
-  + `  if (ctx.strokeRect) ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW, boxH);`
+  + `  const boxW = Math.min(plotW - 12, 336);`
+  + `  const boxH = tipLines.length * 16 + 12;`
+  + `  const boxX = (hx + 12 + boxW <= plotRight) ? hx + 12 : Math.max(plotLeft + 4, hx - 12 - boxW);`
+  + `  const boxY = plotTop + 8;`
+  + `  ctx.fillStyle = TIP_BG;`
+  + `  ctx.strokeStyle = TIP_BORDER;`
+  + `  ctx.lineWidth = 1;`
+  + `  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(boxX, boxY, boxW, boxH, 8); ctx.fill(); ctx.stroke(); }`
+  + `  else { ctx.fillRect(boxX, boxY, boxW, boxH); if (ctx.strokeRect) ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW, boxH); }`
   + `  ctx.textAlign = 'left';`
   + `  for (let i = 0; i < tipLines.length; i += 1) {`
-  + `   ctx.fillStyle = tipColors[i];`
-  + `   ctx.fillText(tipLines[i], boxX + 8, boxY + 12 + i * 15, boxW - 16);`
+  + `   if (i > 0 && ctx.arc && ctx.fill) {`
+  + `    ctx.fillStyle = tipColors[i];`
+  + `    ctx.beginPath(); ctx.arc(boxX + 12, boxY + 14 + i * 16, 3, 0, Math.PI * 2); ctx.fill();`
+  + `   }`
+  + `   ctx.fillStyle = i === 0 ? AXIS_TEXT : tipColors[i];`
+  + `   ctx.fillText(tipLines[i], boxX + (i === 0 ? 10 : 20), boxY + 14 + i * 16, boxW - 26);`
   + `  }`
   + `  ctx.restore();`
   + ` }`
   + ` if (G.frozen) {`
-  + `  const badge = '\u23f8 一時停止中 — Space で再開';`
+  + `  const badge = '\\u23f8 一時停止中 — Space で再開';`
   + `  ctx.save();`
   + `  ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';`
   + `  const tw = ctx.measureText ? ctx.measureText(badge).width : badge.length * 9;`
-  + `  const bw = tw + 20, bh = 24;`
+  + `  const bw = tw + 22, bh = 24;`
   + `  const bx = plotLeft + (plotW - bw) / 2, by = plotTop + 8;`
-  + `  ctx.fillStyle = 'rgba(20,24,32,0.88)';`
-  + `  ctx.strokeStyle = '#3794ff';`
+  + `  ctx.fillStyle = BADGE_BG;`
+  + `  ctx.strokeStyle = TIP_BORDER;`
   + `  ctx.lineWidth = 1.25;`
   + `  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 12); ctx.fill(); ctx.stroke(); }`
   + `  else { ctx.fillRect(bx, by, bw, bh); if (ctx.strokeRect) ctx.strokeRect(bx + 0.5, by + 0.5, bw, bh); }`
-  + `  ctx.fillStyle = '#ffffff';`
+  + `  ctx.fillStyle = BADGE_FG;`
   + `  ctx.textAlign = 'center';`
   + `  ctx.textBaseline = 'middle';`
   + `  ctx.fillText(badge, bx + bw / 2, by + bh / 2);`
@@ -579,33 +778,47 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` if (vis.length === 0) {`
   + `  ctx.fillStyle = AXIS_TEXT;`
   + `  ctx.textAlign = 'center';`
-  + `  ctx.fillText('系列未選択', plotLeft + plotW / 2, plotTop + plotH / 2);`
+  + `  ctx.fillText('系列未選択', plotLeft + plotW / 2, plotTop + plotH / 2 - 10);`
+  + `  ctx.save();`
+  + `  ctx.globalAlpha = 0.65;`
+  + `  ctx.fillText('+ 追加 から監視する変数を選択', plotLeft + plotW / 2, plotTop + plotH / 2 + 12);`
+  + `  ctx.restore();`
   + `  ctx.textAlign = 'left';`
   + ` }`
-  + ` paintStatus();`
+  + ` paintStatus(vis);`
   + `}`
   // The enum lane separator above stays GRID: it is a 1px plot line like the
   // grid, and its label is drawn in the series colour just above it.
-  + `function paintStatus() {`
-  + ` if (!statusBox) return;`
-  + ` const next = '系列 ' + G.order.length + ' / 表示 ' + visible().length`
-  + `  + ' / 保持上限 ' + MAX_POINTS + '点';`
-  + ` if (statusBox.textContent !== next) statusBox.textContent = next;`
+  + `function paintStatus(vis) {`
+  + ` const list = Array.isArray(vis) ? vis : visible();`
+  + ` const vc = list.length;`
+  + ` if (statusBox) {`
+  + `  const next = '系列 ' + G.order.length + ' / 表示 ' + vc + ' / 保持上限 ' + MAX_POINTS + '点';`
+  + `  if (statusBox.textContent !== next) statusBox.textContent = next;`
+  + ` }`
+  + ` if (telemBox && telemText) {`
+  + `  const hz = estimateHz(list);`
+  + `  const state = G.frozen ? 'paused' : (hz > 0 ? 'live' : 'idle');`
+  + `  if (telemBox.getAttribute('data-state') !== state) telemBox.setAttribute('data-state', state);`
+  + `  const tNext = (G.frozen ? 'HOLD' : (hz > 0 ? hz + ' Hz' : 'IDLE')) + ' · CH ' + vc + '/' + G.order.length;`
+  + `  if (telemText.textContent !== tNext) telemText.textContent = tNext;`
+  + ` }`
   + `}`
-  + `function fail(msg) { if (errBox) { errBox.textContent = msg; errBox.className = 'err'; } }`
-  + `function note(msg) { if (noteBox) { noteBox.textContent = msg; noteBox.className = 'note'; } }`
-+ `function clearErr() { if (errBox) { errBox.textContent = ''; errBox.className = 'err'; } }`
+  + `function fail(msg) { if (errBox) { errBox.textContent = msg; errBox.className = 'err msg'; } }`
+  + `function note(msg) { if (noteBox) { noteBox.textContent = msg; noteBox.className = 'note msg'; } }`
+  + `function clearErr() { if (errBox) { errBox.textContent = ''; errBox.className = 'err msg'; } }`
   // One timer per poll period, coalescing every batch that lands inside it.
   // A rAF-driven repaint would cap the table at the display refresh, so the
   // readout is on its own clock: 100Hz values on a 60Hz screen.
   + `function scheduleReadout() {`
-  + ` if (G.readoutQueued) return;`
+  + ` if (G.readoutQueued || document.hidden) return;`
   + ` G.readoutQueued = 1;`
   + ` if (typeof setTimeout !== 'function') { runReadout(); return; }`
   + ` setTimeout(runReadout, READOUT_MS);`
   + `}`
   + `function runReadout() {`
   + ` G.readoutQueued = 0;`
+  + ` if (document.hidden) return;`
   + ` paintReadout();`
   + `}`
   + `function setCell(cell, next) {`
@@ -621,13 +834,15 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  if (!s.row) continue;`
   + `  ensureRange(s);`
   + `  const numeric = s.kind !== 'enum' && s.kind !== 'string' && s.hasRange;`
+  + `  setCell(s.row.last, s.lastLabel === '' ? '-' : s.lastLabel);`
   + `  setCell(s.row.min, numeric ? fmtValue(s.min, s.kind) : '-');`
   + `  setCell(s.row.max, numeric ? fmtValue(s.max, s.kind) : '-');`
-  + `  setCell(s.row.last, s.lastLabel === '' ? '-' : s.lastLabel);`
+  + `  setCell(s.row.avg, numeric ? fmtValue(s.avg, s.kind) : '-');`
+  + `  setCell(s.row.delta, numeric ? fmtValue(s.max - s.min, s.kind) : '-');`
   + `  setCell(s.row.unit, u);`
   + `  if (s.row.tr) {`
   + `   const tip = numeric`
-  + `    ? (s.name + '  AVG: ' + fmtValue(s.avg, s.kind) + '  \u0394: ' + fmtValue(s.max - s.min, s.kind) + '  (' + s.pts.length + '点)')`
+  + `    ? (s.name + '  AVG: ' + fmtValue(s.avg, s.kind) + '  \\u0394: ' + fmtValue(s.max - s.min, s.kind) + '  (' + s.len + '点)')`
   + `    : s.name;`
   + `   if (s.row.tr.title !== tip) s.row.tr.title = tip;`
   + `  }`
@@ -635,61 +850,85 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` const nextUnit = mixed ? '(単位混在)' : shared;`
   + ` if (unitBox && unitBox.textContent !== nextUnit) unitBox.textContent = nextUnit;`
   + `}`
+  + `function syncSpotlightAttrs() {`
+  + ` const spot = activeSpotlight();`
+  + ` for (let i = 0; i < G.order.length; i += 1) {`
+  + `  const s = G.series.get(G.order[i]);`
+  + `  if (s && s.row && s.row.tr) s.row.tr.setAttribute('data-spotlight', spot === s.name ? 'true' : (spot ? 'dim' : 'false'));`
+  + ` }`
+  + `}`
   + `function toggle(name) {`
   + ` const s = G.series.get(name);`
   + ` if (!s) return;`
   + ` s.visible = !s.visible;`
   + ` if (s.li) s.li.setAttribute('data-visible', s.visible ? 'true' : 'false');`
+  + ` if (!s.visible && G.spotlight === name) { G.spotlight = null; syncSpotlightAttrs(); }`
+  + ` if (!s.visible && G.hoverSpotlight === name) { G.hoverSpotlight = null; syncSpotlightAttrs(); }`
   + ` schedule();`
   + `}`
   + `function toggleSpotlight(name) {`
+  + ` const s = G.series.get(name);`
+  + ` if (!s || !s.visible) return;`
   + ` G.spotlight = G.spotlight === name ? null : name;`
-  + ` for (let i = 0; i < G.order.length; i += 1) {`
-  + `  const s = G.series.get(G.order[i]);`
-  + `  if (s && s.row && s.row.tr) s.row.tr.setAttribute('data-spotlight', G.spotlight === s.name ? 'true' : (G.spotlight ? 'dim' : 'false'));`
-  + ` }`
+  + ` syncSpotlightAttrs();`
+  + ` schedule();`
+  + `}`
+  + `function clearSpotlight() {`
+  + ` if (G.spotlight === null && G.hoverSpotlight === null && G.hoverX === null) return;`
+  + ` G.spotlight = null;`
+  + ` G.hoverSpotlight = null;`
+  + ` G.hoverX = null;`
+  + ` syncSpotlightAttrs();`
   + ` schedule();`
   + `}`
   + `function dropSeries(names) {`
   + ` for (let i = 0; i < names.length; i += 1) G.series.delete(names[i]);`
   + ` G.order = G.order.filter((n) => G.series.has(n));`
   + ` if (G.spotlight && !G.series.has(G.spotlight)) G.spotlight = null;`
+  + ` if (G.hoverSpotlight && !G.series.has(G.hoverSpotlight)) G.hoverSpotlight = null;`
   + `}`
   + `function rebuild() {`
+  + ` const labels = computeDisplayLabels(G.order);`
   + ` legend.textContent = '';`
   + ` for (let i = 0; i < G.order.length; i += 1) {`
   + `  const s = G.series.get(G.order[i]);`
+  + `  s.label = labels.get(s.name) || s.name;`
   + `  const li = mk('li');`
   + `  li.setAttribute('data-name', s.name);`
   + `  li.setAttribute('data-visible', s.visible ? 'true' : 'false');`
   + `  li.setAttribute('data-kind', s.kind);`
   + `  const sw = mk('span'); sw.className = 'sw'; sw.style.background = s.color;`
-  + `  const nm = mk('span'); nm.className = 'nm'; nm.textContent = s.name; nm.title = s.name;`
+  + `  const nm = mk('span'); nm.className = 'nm'; nm.textContent = s.label; nm.title = s.name;`
   + `  const x = mk('button'); x.textContent = '\\u00d7'; x.title = s.name + ' を削除';`
   + `  x.addEventListener('click', (e) => { if (e && e.stopPropagation) e.stopPropagation(); remove(s.name); });`
   + `  li.appendChild(sw); li.appendChild(nm); li.appendChild(x);`
   + `  li.addEventListener('click', () => toggle(s.name));`
+  + `  li.addEventListener('mouseenter', () => { if (s.visible && G.spotlight === null) { G.hoverSpotlight = s.name; syncSpotlightAttrs(); schedule(); } });`
+  + `  li.addEventListener('mouseleave', () => { if (G.hoverSpotlight === s.name) { G.hoverSpotlight = null; syncSpotlightAttrs(); schedule(); } });`
   + `  legend.appendChild(li);`
   + `  s.li = li;`
   + ` }`
-  + ` const stale = Array.prototype.slice.call(readout.children).filter((el) => el.dataset && el.dataset.gen === '1');`
-  + ` for (let i = 0; i < stale.length; i += 1) readout.removeChild(stale[i]);`
+  + ` const stale = Array.prototype.slice.call(readoutBody.children).filter((el) => el.dataset && el.dataset.gen === '1');`
+  + ` for (let i = 0; i < stale.length; i += 1) readoutBody.removeChild(stale[i]);`
+  + ` const spot = activeSpotlight();`
   + ` for (let i = 0; i < G.order.length; i += 1) {`
   + `  const s = G.series.get(G.order[i]);`
   + `  const tr = mk('tr');`
   + `  tr.dataset.gen = '1';`
   + `  tr.setAttribute('data-name', s.name);`
-  + `  tr.setAttribute('data-spotlight', G.spotlight === s.name ? 'true' : (G.spotlight ? 'dim' : 'false'));`
+  + `  tr.setAttribute('data-spotlight', spot === s.name ? 'true' : (spot ? 'dim' : 'false'));`
   + `  tr.addEventListener('click', () => toggleSpotlight(s.name));`
   + `  const cells = { tr: tr };`
   + `  const put = (key, cls, text) => { const td = mk('td'); td.className = cls; td.textContent = text; tr.appendChild(td); cells[key] = td; };`
-  + `  put('n', 'n', s.name);`
-  + `  if (cells.n && cells.n.style) cells.n.style.boxShadow = 'inset 3px 0 0 ' + s.color;`
+  + `  put('n', 'n', s.label);`
+  + `  if (cells.n) { cells.n.title = s.name; if (cells.n.style) cells.n.style.boxShadow = 'inset 3px 0 0 ' + s.color; }`
+  + `  put('last', 'v curr', '-');`
   + `  put('min', 'v', '-');`
   + `  put('max', 'v', '-');`
-  + `  put('last', 'v', '-');`
+  + `  put('avg', 'v', '-');`
+  + `  put('delta', 'v', '-');`
   + `  put('unit', 'u', '');`
-  + `  readout.appendChild(tr);`
+  + `  readoutBody.appendChild(tr);`
   + `  s.row = cells;`
   + ` }`
   + ` paintReadout();`
@@ -744,7 +983,7 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + `  if (!d || typeof d.name !== 'string' || d.name === '') continue;`
   + `  const fresh = !G.series.has(d.name);`
   + `  const s = seriesFor(d.name);`
-  + `  if (typeof d.color === 'string' && d.color !== '') s.color = d.color;`
+  + `  if (isValidColor(d.color)) { s.color = d.color.trim(); s.customColor = true; }`
   // visible is honoured on first sight only: the host echoes visible:true for
   // every series on every change, and re-applying it would undo a local toggle.
   + `  if (fresh && typeof d.visible === 'boolean') s.visible = d.visible;`
@@ -786,26 +1025,51 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` note(hit.length + ' 件の系列を削除しました');`
   + ` clearErr();`
   + `}`
+  + `function clearBuffer() {`
+  + ` for (let i = 0; i < G.order.length; i += 1) {`
+  + `  const s = G.series.get(G.order[i]);`
+  + `  if (s) rbClear(s);`
+  + ` }`
+  + ` paintReadout();`
+  + ` schedule();`
+  + ` note('波形バッファをクリアしました');`
+  + `}`
   // The host owns the archive and the save dialog; the panel only asks.
   + `function downloadCsv() {`
   + ` vscode.postMessage({ kind: 'graph-download-csv' });`
   + ` note('CSV書き出しを要求しました');`
   + `}`
+  + `function syncWindowPills(ms) {`
+  + ` if (winSel) winSel.value = String(ms);`
+  + ` const btns = qa('[data-window-ms]');`
+  + ` for (let i = 0; i < btns.length; i += 1) {`
+  + `  const b = btns[i];`
+  + `  const active = Number(b.getAttribute('data-window-ms')) === ms;`
+  + `  b.className = active ? 'active' : '';`
+  + `  b.setAttribute('aria-pressed', active ? 'true' : 'false');`
+  + ` }`
+  + `}`
   + `function setWindow(ms) {`
   + ` if (!(ms > 0)) return;`
   + ` G.windowMs = ms;`
+  + ` syncWindowPills(ms);`
   + ` for (let i = 0; i < G.order.length; i += 1) {`
   + `  const s = G.series.get(G.order[i]);`
   + `  s.dirty = true;`
-  + `  const cut = lowerBound(s.pts, s.pts.length ? s.pts[s.pts.length - 1].t - ms : 0);`
-  + `  if (cut > 0) s.pts.splice(0, cut);`
+  + `  if (s.len > 0) {`
+  + `   const cutoff = rbT(s, s.len - 1) - ms;`
+  + `   let cut = 0;`
+  + `   if (s.mono) { cut = lowerBound(s, cutoff); }`
+  + `   else { while (cut < s.len && rbT(s, cut) < cutoff) cut += 1; }`
+  + `   rbDrop(s, cut);`
+  + `  }`
   + ` }`
   // Pruning to the window changed every min/max, so the table owes a repaint.
   + ` scheduleReadout();`
   + ` schedule();`
   + `}`
   + `function schedule() {`
-  + ` if (G.queued) return;`
+  + ` if (G.queued || document.hidden) return;`
   + ` G.queued = 1;`
   + ` if (typeof requestAnimationFrame === 'function') requestAnimationFrame(frame);`
   + ` else frame();`
@@ -826,40 +1090,70 @@ const GRAPH_SCRIPT = `var __SEED = __GRAPH_SEED__;`
   + ` else if (k === 'graph-series') onSeries(m);`
   + `});`
   + `window.addEventListener('resize', schedule);`
-  // A theme switch restyles the page without a message; the canvas cannot read
-  // a custom property, so the resolved colour has to be pulled again.
-  + `if (typeof matchMedia === 'function') {`
+  + `if (typeof document.addEventListener === 'function') {`
+  + ` document.addEventListener('visibilitychange', () => { if (!document.hidden) { scheduleReadout(); schedule(); } });`
+  + `}`
+  // VS Code switches themes by updating body classes (vscode-light / vscode-dark /
+  // vscode-high-contrast) and CSS custom properties, not prefers-color-scheme.
+  + `if (typeof MutationObserver === 'function' && document.body) {`
   + ` try {`
-  + `  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { resolveAxisText(); schedule(); });`
-  + ` } catch (e) { /* older webview: the boot-time value stands */ }`
+  + `  new MutationObserver(() => { resolveAxisText(); rebuild(); schedule(); }).observe(document.body, { attributes: true, attributeFilter: ['class'] });`
+  + ` } catch (e) { /* keep the boot-time value */ }`
   + `}`
   + `if (typeof ResizeObserver === 'function' && wrap) { new ResizeObserver(schedule).observe(wrap); }`
   + `q('[data-testid="graph-add"]').addEventListener('click', () => pickVars());`
   + `q('[data-testid="graph-remove"]').addEventListener('click', () => remove(picker ? picker.value : ''));`
   + `q('[data-testid="graph-clear"]').addEventListener('click', removeAll);`
+  + `const clearBufBtn = q('[data-testid="graph-clear-buffer"]');`
+  + `if (clearBufBtn) clearBufBtn.addEventListener('click', clearBuffer);`
   + `q('[data-testid="graph-download-csv"]').addEventListener('click', downloadCsv);`
+  + `if (winPills && typeof winPills.addEventListener === 'function') {`
+  + ` winPills.addEventListener('click', (e) => {`
+  + `  const t = e && e.target && typeof e.target.getAttribute === 'function' ? e.target : null;`
+  + `  if (!t) return;`
+  + `  const ms = parseInt(String(t.getAttribute('data-window-ms') || ''), 10);`
+  + `  if (ms > 0) setWindow(ms);`
+  + ` });`
+  + `}`
   + `G.frozen = false; G.hoverX = null; G.yLocked = false; G.yLockMin = 0; G.yLockMax = 1; G.lastYMin = 0; G.lastYMax = 1;`
   + `const freezeBtn = q('[data-testid="graph-freeze"]');`
-  + `const toggleFreeze = () => { G.frozen = !G.frozen; if (freezeBtn) { freezeBtn.textContent = G.frozen ? '再開' : '一時停止'; freezeBtn.className = G.frozen ? 'active' : ''; } note(G.frozen ? '波形を一時停止中 (Spaceで再開)' : '波形を再開しました'); schedule(); };`
+  + `const freezeLbl = q('[data-testid="graph-freeze-label"]');`
+  + `const toggleFreeze = () => { G.frozen = !G.frozen; if (freezeLbl) freezeLbl.textContent = G.frozen ? '再開' : '一時停止'; else if (freezeBtn) freezeBtn.textContent = G.frozen ? '再開' : '一時停止'; if (freezeBtn) freezeBtn.className = G.frozen ? 'warn active' : 'warn'; note(G.frozen ? '波形を一時停止中 (Spaceで再開)' : '波形を再開しました'); schedule(); };`
   + `if (freezeBtn) freezeBtn.addEventListener('click', toggleFreeze);`
   + `const yLockBtn = q('[data-testid="graph-ylock"]');`
-  + `const toggleYLock = () => { G.yLocked = !G.yLocked; if (G.yLocked) { G.yLockMin = G.lastYMin; G.yLockMax = G.lastYMax > G.lastYMin ? G.lastYMax : G.lastYMin + 1; } if (yLockBtn) { yLockBtn.textContent = G.yLocked ? 'Y軸: 固定' : 'Y軸: 自動'; yLockBtn.className = G.yLocked ? 'active' : ''; } note(G.yLocked ? 'Y軸スケールを固定しました' : 'Y軸オートスケールに戻しました'); schedule(); };`
+  + `const yLockLbl = q('[data-testid="graph-ylock-label"]');`
+  + `const toggleYLock = () => { G.yLocked = !G.yLocked; if (G.yLocked) { G.yLockMin = G.lastYMin; G.yLockMax = G.lastYMax > G.lastYMin ? G.lastYMax : G.lastYMin + 1; } if (yLockLbl) yLockLbl.textContent = G.yLocked ? 'Y軸: 固定' : 'Y軸: 自動'; else if (yLockBtn) yLockBtn.textContent = G.yLocked ? 'Y軸: 固定' : 'Y軸: 自動'; if (yLockBtn) yLockBtn.className = G.yLocked ? 'active' : ''; note(G.yLocked ? 'Y軸スケールを固定しました' : 'Y軸オートスケールに戻しました'); schedule(); };`
   + `if (yLockBtn) yLockBtn.addEventListener('click', toggleYLock);`
-  + `if (typeof window.addEventListener === 'function') { window.addEventListener('keydown', (e) => { if (!e) return; const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : ''; if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; if (e.key === ' ') { if (e.preventDefault) e.preventDefault(); toggleFreeze(); } else if (e.key === 'y' || e.key === 'Y') { toggleYLock(); } else if (e.key >= '1' && e.key <= '5') { const ms = WINDOWS[parseInt(e.key, 10) - 1]; if (ms) { if (winSel) winSel.value = String(ms); setWindow(ms); } } }); }`
+  + `if (typeof window.addEventListener === 'function') {`
+  + ` window.addEventListener('keydown', (e) => {`
+  + `  if (!e || e.ctrlKey || e.metaKey || e.altKey) return;`
+  + `  const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : '';`
+  + `  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;`
+  + `  if (e.key === ' ') { if (tag === 'BUTTON') return; if (e.preventDefault) e.preventDefault(); toggleFreeze(); }`
+  + `  else if (e.key === 'y' || e.key === 'Y') { toggleYLock(); }`
+  + `  else if (e.key === 'c' || e.key === 'C') { clearBuffer(); }`
+  + `  else if (e.key === 'Escape') { clearSpotlight(); }`
+  + `  else if (e.key >= '1' && e.key <= '5') { const ms = WINDOWS[parseInt(e.key, 10) - 1]; if (ms) setWindow(ms); }`
+  + ` });`
+  + `}`
   + `if (canvas && typeof canvas.addEventListener === 'function') {`
-  + ` canvas.addEventListener('mousemove', (e) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null; if (!r || !e) return; G.hoverX = e.clientX - r.left; schedule(); });`
+  + ` canvas.addEventListener('mousemove', (e) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null; if (!r || !e) return; G.hoverX = e.clientX - r.left - (canvas.clientLeft || 0); schedule(); });`
   + ` canvas.addEventListener('mouseleave', () => { if (G.hoverX !== null) { G.hoverX = null; schedule(); } });`
-  + ` canvas.addEventListener('wheel', (e) => { if (!e) return; if (e.preventDefault) e.preventDefault(); let cur = WINDOWS.indexOf(G.windowMs); if (cur < 0) cur = 2; const dir = e.deltaY > 0 ? 1 : (e.deltaY < 0 ? -1 : 0); if (dir === 0) return; const nextIdx = clamp(cur + dir, 0, WINDOWS.length - 1); if (nextIdx === cur) return; const ms = WINDOWS[nextIdx]; if (winSel) winSel.value = String(ms); setWindow(ms); }, { passive: false });`
+  + ` canvas.addEventListener('wheel', (e) => { if (!e) return; if (e.preventDefault) e.preventDefault(); let cur = WINDOWS.indexOf(G.windowMs); if (cur < 0) cur = 2; const dir = e.deltaY > 0 ? 1 : (e.deltaY < 0 ? -1 : 0); if (dir === 0) return; const nextIdx = clamp(cur + dir, 0, WINDOWS.length - 1); if (nextIdx === cur) return; setWindow(WINDOWS[nextIdx]); }, { passive: false });`
   + `}`
   + `if (picker) picker.addEventListener('keydown', (e) => { if (e && e.key === 'Enter') pickVars(); });`
   + `if (winSel) winSel.addEventListener('change', () => setWindow(parseInt(winSel.value, 10)));`
-  + `if (Array.isArray(__SEED)) for (let i = 0; i < __SEED.length; i += 1) seriesFor(String(__SEED[i]));`
   + `resolveAxisText();`
+  + `if (Array.isArray(__SEED)) for (let i = 0; i < __SEED.length; i += 1) seriesFor(String(__SEED[i]));`
   + `rebuild();`
   + `schedule();`;
 
 /** Self-contained document for a webview opened in the editor area. */
-export function graphPanelHtml(selected: readonly string[] = []): string {
+export function graphPanelHtml(
+  selected: readonly string[] = [],
+  nonce: string = randomBytes(16).toString("base64"),
+): string {
+  const safeNonce = nonce.replace(/[^A-Za-z0-9+/=_-]/g, "");
   // The seed is interpolated into a <script> block, so every character that
   // could close the block or start a tag is escaped as a JS string escape.
   const seed = JSON.stringify(selected)
@@ -867,39 +1161,50 @@ export function graphPanelHtml(selected: readonly string[] = []): string {
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e");
   const script = GRAPH_SCRIPT
-    .replace("__GRAPH_SEED__", seed)
-    .replace("__GRAPH_WINDOWS__", JSON.stringify(GRAPH_WINDOW_OPTIONS))
-    .replace("__MAX_POINTS__", String(MAX_POINTS))
-    .replace("__PRUNE_BATCH__", String(PRUNE_BATCH))
-    .replace("__DEFAULT_WINDOW_MS__", String(DEFAULT_WINDOW_MS));
+    .replace("__GRAPH_SEED__", () => seed)
+    .replace("__GRAPH_WINDOWS__", () => JSON.stringify(GRAPH_WINDOW_OPTIONS))
+    .replace("__MAX_POINTS__", () => String(MAX_POINTS))
+    .replace("__PRUNE_BATCH__", () => String(PRUNE_BATCH))
+    .replace("__DEFAULT_WINDOW_MS__", () => String(DEFAULT_WINDOW_MS));
   return `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">`
+    + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${safeNonce}';">`
     + `<meta name="viewport" content="width=device-width, initial-scale=1.0">`
     + `<title>${GRAPH_PANEL_TITLE}</title>${GRAPH_CSS}</head>`
-    + `<body><h1>${GRAPH_PANEL_TITLE} <span class="ver">v${EXT_VERSION}</span></h1>`
+    + `<body>`
+    + `<div class="hdr"><div class="brand"><h1>${GRAPH_PANEL_TITLE} <span class="ver">v${EXT_VERSION}</span></h1></div>`
+    + `<div data-testid="graph-telemetry" class="telem" data-state="idle"><span class="dot"></span><span data-testid="graph-telemetry-text">IDLE · CH 0/0</span></div></div>`
     + `<div class="bar" role="toolbar" aria-label="グラフ操作">`
-    + `<div class="grp"><span class="lbl">系列</span>`
+    + `<div class="grp"><span class="lbl">CH</span>`
     + `<input data-testid="graph-var-picker" type="text" placeholder="sys.loop_hz" aria-label="系列名（変数ピッカーの検索文字列）">`
-    + `<button data-testid="graph-add" type="button" class="primary" title="変数ピッカーから系列を選ぶ">追加</button>`
-    + `<button data-testid="graph-remove" type="button" title="入力した名前を系列から削除">削除</button>`
-  + `<button data-testid="graph-clear" type="button" title="登録中の系列をすべて削除">全削除</button></div>`
-    + `<div class="grp"><span class="lbl">表示範囲</span><select data-testid="graph-window" aria-label="時間幅">`
+    + `<button data-testid="graph-add" type="button" class="primary" title="変数ピッカーから系列を選ぶ">+ 追加</button>`
+    + `<button data-testid="graph-remove" type="button" class="subtle" title="入力した名前を系列から削除">削除</button>`
+    + `<button data-testid="graph-clear" type="button" class="subtle" title="登録中の系列をすべて削除">全削除</button></div>`
+    + `<span class="sep" aria-hidden="true"></span>`
+    + `<div class="grp"><span class="lbl">TIMEBASE</span>`
+    + `<div data-testid="graph-window-pills" class="seg" role="group" aria-label="時間幅">`
+    + GRAPH_WINDOW_OPTIONS.map((ms) =>
+      `<button type="button" data-window-ms="${ms}" class="${ms === DEFAULT_WINDOW_MS ? "active" : ""}" aria-pressed="${ms === DEFAULT_WINDOW_MS ? "true" : "false"}">${ms / 1000}s</button>`).join("")
+    + `</div>`
+    + `<select data-testid="graph-window" class="sr-select" aria-label="時間幅">`
     + GRAPH_WINDOW_OPTIONS.map((ms) =>
       `<option value="${ms}"${ms === DEFAULT_WINDOW_MS ? " selected" : ""}>${ms / 1000}s</option>`).join("")
-    + `</select>`
-    + `<button data-testid="graph-ylock" type="button" title="Y軸スケールを固定 / 自動切替 (Y)">Y軸: 自動</button>`
-    + `<button data-testid="graph-freeze" type="button" title="波形描画を一時停止 / 再開 (Space)">一時停止</button>`
-    + `<button data-testid="graph-download-csv" type="button" title="表示中の系列をCSVで保存">CSV保存</button></div>`
-    + `<span data-testid="graph-y-unit" class="note"></span></div>`
-    + `<p data-testid="graph-error" class="err msg" role="alert"></p>`
-    + `<p data-testid="graph-note" class="note msg"></p>`
+    + `</select></div>`
+    + `<span class="sep" aria-hidden="true"></span>`
+    + `<div class="grp">`
+    + `<button data-testid="graph-freeze" type="button" class="warn" title="波形描画を一時停止 / 再開 (Space)"><span data-testid="graph-freeze-label">一時停止</span><kbd>Space</kbd></button>`
+    + `<button data-testid="graph-ylock" type="button" title="Y軸スケールを固定 / 自動切替 (Y)"><span data-testid="graph-ylock-label">Y軸: 自動</span><kbd>Y</kbd></button>`
+    + `<button data-testid="graph-clear-buffer" type="button" title="波形バッファと統計をクリア (C)">クリア<kbd>C</kbd></button>`
+    + `<button data-testid="graph-download-csv" type="button" title="表示中の系列をCSVで保存">CSV</button></div>`
+    + `<span data-testid="graph-y-unit" class="unit-pill"></span></div>`
+    + `<div class="msgs"><p data-testid="graph-error" class="err msg" role="alert"></p><p data-testid="graph-note" class="note msg"></p></div>`
     + `<div data-testid="graph-wrap" class="wrap">`
     + `<canvas data-testid="graph-canvas"></canvas></div>`
     + `<ul data-testid="graph-selected" class="series" aria-label="系列"></ul>`
-    + `<table data-testid="graph-readout" class="read"><thead><tr>`
-    + `<th>NAME</th><th>MIN</th><th>MAX</th><th>LAST</th><th>UNIT</th>`
-    + `</tr></thead></table>`
-    + `<footer><span data-testid="graph-status" class="stat"></span><span class="keys">Space: 一時停止 · Y: Y軸固定 · 1-5/Wheel: 時間幅</span></footer>`
-    + `<script>${script}</` + `script>`
+    + `<div class="read-wrap"><table data-testid="graph-readout" class="read"><thead><tr>`
+    + `<th>NAME</th><th>CURR</th><th>MIN</th><th>MAX</th><th>AVG</th><th>&Delta;</th><th>UNIT</th>`
+    + `</tr></thead><tbody data-testid="graph-readout-body"></tbody></table></div>`
+    + `<footer><span data-testid="graph-status" class="stat"></span><span class="keys">Space: 一時停止 · Y: Y軸固定 · C: クリア · Esc: 解除 · 1-5/Wheel: 時間幅</span></footer>`
+    + `<script nonce="${safeNonce}">${script}</` + `script>`
     + `</body></html>`;
 }
 
@@ -936,5 +1241,3 @@ export function parseGraphPanelMessage(raw: unknown): GraphPanelMessage | null {
   }
   return null;
 }
-
-

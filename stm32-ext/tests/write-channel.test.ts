@@ -2,6 +2,7 @@
 // and request/response correlation against the live sidecar.
 import { describe, expect, it } from "vitest";
 import {
+  LineFramer,
   PendingWrites,
   WRITE_RESULT_PREFIX,
   buildWriteRequest,
@@ -15,6 +16,21 @@ describe("write request framing", () => {
       id: "w1", op: "write", address: "0x200000bc", size: 4, value: "1287",
       base: "0x200000bc", symbolSize: 4,
     });
+  });
+  it("forwards optional bitOffset/bitSize and kind when provided", () => {
+    const bf = JSON.parse(buildWriteRequest(
+      "w2", "0x200000bc", 4, "5", "0x200000bc", 4,
+      { bitOffset: 3, bitSize: 4 },
+    ));
+    expect(bf).toEqual({
+      id: "w2", op: "write", address: "0x200000bc", size: 4, value: "5",
+      base: "0x200000bc", symbolSize: 4, bitOffset: 3, bitSize: 4,
+    });
+    const str = JSON.parse(buildWriteRequest(
+      "w3", "0x200000c0", 16, "1234", "0x200000c0", 16,
+      { kind: "string" },
+    ));
+    expect(str.kind).toBe("string");
   });
   it("sends a hex value through untouched for the sidecar to parse", () => {
     const parsed = JSON.parse(buildWriteRequest("w1", "0x200000bc", 4, "0xFF", "0x200000bc", 4));
@@ -102,5 +118,37 @@ describe("request/response correlation", () => {
     p.abandon("session stopped");
     expect((await a.done).error).toBe("session stopped");
     expect((await b.done).error).toBe("session stopped");
+  });
+});
+
+describe("LineFramer", () => {
+  it("reassembles WRITE-RESULT lines split across Buffer chunks and multi-byte UTF-8", async () => {
+    const framer = new LineFramer();
+    const p = new PendingWrites(1000);
+    const req = p.expect();
+    const full = Buffer.from(
+      `${WRITE_RESULT_PREFIX}{"id":"${req.id}","ok":false,"error":"エラー発生"}\r\n`,
+      "utf8",
+    );
+    // Split right inside the multi-byte UTF-8 error text.
+    const mid = full.indexOf(0xe3) + 1;
+    const lines1 = framer.push(full.subarray(0, mid));
+    expect(lines1).toEqual([]);
+    const lines2 = framer.push(full.subarray(mid));
+    expect(lines2).toHaveLength(1);
+    expect(p.settle(lines2[0]!)).toBe(true);
+    const res = await req.done;
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("エラー発生");
+  });
+
+  it("flushes trailing unterminated text and resets cleanly", () => {
+    const framer = new LineFramer();
+    expect(framer.push("partial")).toEqual([]);
+    expect(framer.flush()).toEqual(["partial"]);
+    expect(framer.flush()).toEqual([]);
+    framer.push("discarded");
+    framer.reset();
+    expect(framer.flush()).toEqual([]);
   });
 });

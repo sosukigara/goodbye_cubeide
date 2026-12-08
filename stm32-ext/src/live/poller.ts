@@ -14,8 +14,15 @@ export interface LiveSample {
   readonly value: string;
 }
 
+function escapeCsvField(field: string): string {
+  if (field.includes(",") || field.includes('"') || field.includes("\n") || field.includes("\r")) {
+    return `"${field.replace(/"/g, '""')}"`;
+  }
+  return field;
+}
+
 export function formatCsvRow(s: LiveSample): string {
-  return `${s.timestamp},${s.address},${s.name},${s.value}`;
+  return `${escapeCsvField(s.timestamp)},${escapeCsvField(s.address)},${escapeCsvField(s.name)},${escapeCsvField(s.value)}`;
 }
 
 export function formatCsv(rows: readonly LiveSample[]): string {
@@ -170,13 +177,17 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
       return Number.parseInt(digits, 16) !== 0 ? "true" : "false";
     }
     if (kind === "scalar") {
-      const u = Number.parseInt(digits, 16);
-      if (!meta.signed) {
-        return String(u);
+      const bits = meta.size > 0 ? meta.size * 8 : len * 4;
+      if (bits <= 32) {
+        const u = Number.parseInt(digits, 16) >>> 0;
+        const mask = bits === 32 ? 0xffffffff : ((1 << bits) - 1) >>> 0;
+        const masked = (u & mask) >>> 0;
+        if (!meta.signed) {
+          return String(masked);
+        }
+        const signed = bits === 32 ? (masked | 0) : ((masked << (32 - bits)) >> (32 - bits));
+        return String(signed);
       }
-      const bits = len * 4;
-      const signed = bits === 32 ? (u | 0) : ((u << (32 - bits)) >> (32 - bits));
-      return String(signed);
     }
     if (kind === "enum") {
       const bits = meta.size > 0 ? meta.size * 8 : len * 4;
@@ -239,7 +250,8 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
         DECODE_U8[i] = (hexNibble(digits.charCodeAt(p)) << 4) | hexNibble(digits.charCodeAt(p + 1));
       }
       const n = byteLen === 8 ? DECODE_DV.getFloat64(0, true) : DECODE_DV.getFloat32(0, true);
-      return Number.isFinite(n) ? n.toPrecision(6) : String(hex);
+      const precision = byteLen === 8 ? 12 : 6;
+      return Number.isFinite(n) ? n.toPrecision(precision) : String(hex);
     }
     const memory = byteLen <= 8 ? DECODE_U8.subarray(0, byteLen) : new Uint8Array(byteLen);
     let nul = -1;
@@ -287,8 +299,11 @@ export function decodeValue(hex: string, meta: LeafMeta | undefined): string {
       const raw = (v >> at) & ((1n << width) - 1n);
       return (meta.signed ? BigInt.asIntN(rawWidth, raw) : raw).toString(10);
     }
-    case "scalar":
-      return (meta.signed ? BigInt.asIntN(len * 4, v) : v).toString(10);
+    case "scalar": {
+      const bits = meta.size > 0 ? meta.size * 8 : len * 4;
+      const masked = BigInt.asUintN(bits, v);
+      return (meta.signed ? BigInt.asIntN(bits, masked) : masked).toString(10);
+    }
     default:
       return `0x${digits} (型不明)`;
   }
@@ -327,7 +342,13 @@ function parseIntegerInput(raw: string): { readonly value: bigint; readonly isHe
  * than a char array.
  */
 export type WriteEncoding =
-  | { readonly ok: true; readonly bits: string; readonly note?: string }
+  | {
+    readonly ok: true;
+    readonly bits: string;
+    readonly note?: string;
+    readonly bitOffset?: number;
+    readonly bitSize?: number;
+  }
   | { readonly ok: false; readonly reason: string };
 
 export function encodeWriteValue(
@@ -438,28 +459,50 @@ export function encodeWriteValue(
       return encodeInt(parsed, meta.signed, meta.type);
     }
     case "string": {
-      const bytes = ENCODE_UTF8.encode(raw);
-      if (bytes.length > width) {
-        return { ok: false, reason: `文字列は ${width} バイトに収まりません (${bytes.length} バイト)` };
+      // Preserve intentional leading/trailing whitespace; require room for NUL terminator.
+      const bytes = ENCODE_UTF8.encode(text);
+      if (bytes.length >= width) {
+        return {
+          ok: false,
+          reason: `文字列 (NUL 終端含む) は ${width} バイトに収まりません (${bytes.length + 1} バイト)`,
+        };
       }
       let bits = 0n;
       for (let i = bytes.length - 1; i >= 0; i--) {
         bits = (bits << 8n) | BigInt(bytes[i]!);
       }
-      return { ok: true, bits: bits.toString(10), note: `"${raw}" → ${bytes.length} バイト` };
+      return { ok: true, bits: bits.toString(10), note: `"${text}" → ${bytes.length} バイト` };
     }
     case "bitfield": {
-      // Writing a bitfield would have to rewrite the neighbouring bits of the
-      // same word; the sidecar only writes whole bytes. Refuse instead.
-      if (!/^\d+$/.test(raw)) {
-        return { ok: false, reason: `bitfield には 0 以上の整数を入力してください: ${raw}` };
+      const bitSize = meta.bitSize;
+      const bitOffset = meta.bitOffset ?? 0;
+      if (bitSize === undefined || !Number.isInteger(bitSize) || bitSize <= 0
+          || !Number.isInteger(bitOffset) || bitOffset < 0
+          || bitOffset + bitSize > width * 8) {
+        return { ok: false, reason: `不正な bitfield 定義です (${meta.type})` };
       }
-      const v = BigInt(raw);
-      const span = 1n << BigInt(meta.bitSize ?? 0);
-      if (v >= span) {
-        return { ok: false, reason: `bitfield は ${meta.bitSize} ビットなので 0..${span - 1n} を入力してください` };
+      const parsed = parseIntegerInput(raw);
+      if (parsed === undefined) {
+        return { ok: false, reason: `bitfield には整数を入力してください: ${raw}` };
       }
-      return { ok: false, reason: `bitfield への直接書き込みは未対応 (隣接ビットの保存が必要なため): ${meta.type}` };
+      const span = 1n << BigInt(bitSize);
+      const minBf = -(span >> 1n);
+      const maxBf = (span >> 1n) - 1n;
+      let v = parsed.value;
+      if (v < 0n) {
+        if (!meta.signed) {
+          return { ok: false, reason: `bitfield (${meta.type}) は符号なしです: ${raw}` };
+        }
+        if (v < minBf) {
+          return { ok: false, reason: `bitfield は ${bitSize} ビット符号付き (${minBf}..${maxBf}) に収まりません` };
+        }
+        v += span;
+      } else if (meta.signed && !parsed.isHex && v > maxBf) {
+        return { ok: false, reason: `bitfield は ${bitSize} ビット符号付き (${minBf}..${maxBf}) に収まりません` };
+      } else if (v >= span) {
+        return { ok: false, reason: `bitfield は ${bitSize} ビットなので 0..${span - 1n} を入力してください` };
+      }
+      return { ok: true, bits: v.toString(10), bitOffset, bitSize };
     }
     default: {
       const parsed = parseIntegerInput(raw);

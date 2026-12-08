@@ -19,6 +19,18 @@ describe("resolveDapLaunch (launch.json stays minimal)", () => {
     )).toEqual({ ok: true, elf: "/tmp/other.elf", target: "stm32f407vg" });
   });
 
+  it("trims whitespace and normalizes explicit target via targetOfMcu", () => {
+    expect(resolveDapLaunch(
+      { elf: "  /tmp/other.elf  ", target: "  STM32G474RETx  " },
+      PERSISTED,
+    )).toEqual({ ok: true, elf: "/tmp/other.elf", target: "stm32g474retx" });
+    expect(resolveDapLaunch({ elf: "   ", target: "   " }, PERSISTED)).toEqual({
+      ok: true,
+      elf: "/fw/build-ext/unit_omni3.elf",
+      target: "stm32g474retx",
+    });
+  });
+
   it("refuses without an ELF (nothing built yet)", () => {
     const r = resolveDapLaunch({}, undefined);
     expect(r.ok).toBe(false);

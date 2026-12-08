@@ -9,6 +9,7 @@
 // re-sends `live-bootstrap` still converges, because bootstrap re-applies state
 // idempotently instead of re-rendering the page.
 
+import { randomBytes } from "node:crypto";
 import type { GccDiagnostic } from "../build/backend.js";
 import type { DiscoveredProject } from "../project/discover.js";
 import { NAME_PATH_JS } from "../live/namePath.js";
@@ -30,6 +31,8 @@ export const SIDEBAR_SECTIONS: readonly SidebarSection[] = [
 /** Log lines retained in the webview before the oldest are dropped. */
 export const SIDEBAR_LOG_MAX_LINES = 2000;
 
+export type SidebarLiveState = "idle" | "starting" | "running" | "paused" | "error";
+
 export interface SidebarState {
   readonly projects: readonly DiscoveredProject[];
   readonly selectedDir: string | undefined;
@@ -41,6 +44,7 @@ export interface SidebarState {
   readonly flashResult: string;
   readonly liveHz: number;
   readonly liveConnected: boolean;
+  readonly liveState?: SidebarLiveState;
   readonly liveSource: string;
   readonly liveDrop: string;
   readonly unresolved: readonly string[];
@@ -67,7 +71,12 @@ export const SIDEBAR_PANEL_DEFAULT_STATE: SidebarState = {
 };
 
 function esc(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function basenameOf(p: string): string {
@@ -75,8 +84,38 @@ function basenameOf(p: string): string {
   return i < 0 ? p : p.slice(i + 1);
 }
 
+function initialLiveState(s: SidebarState): SidebarLiveState {
+  if (s.liveState !== undefined) return s.liveState;
+  return s.liveConnected ? "running" : "idle";
+}
+
+function heroHeader(s: SidebarState): string {
+  const projName = s.selectedDir
+    ? (s.projects.find((p) => p.dir === s.selectedDir)?.name ?? basenameOf(s.selectedDir))
+    : "未選択";
+  const mcuBadge = s.elfPath !== "" ? basenameOf(s.elfPath) : "ELF なし";
+  const ls = initialLiveState(s);
+  const dotCls = ls === "running" ? "ok" : ls === "error" ? "bad" : ls === "idle" ? "idle" : "run";
+  const liveLabel = ls === "running" ? "監視中" : ls === "paused" ? "一時停止"
+    : ls === "starting" ? "接続中" : ls === "error" ? "エラー" : "停止";
+  return `<header class="hero" data-testid="hero-header">`
+    + `<div class="hero-top">`
+    + `<div class="hero-id">`
+    + `<span class="hero-dot ${dotCls}" data-testid="hero-live-dot" title="${liveLabel}"></span>`
+    + `<span class="hero-proj" data-testid="hero-project" title="${esc(s.selectedDir ?? "")}">${esc(projName)}</span>`
+    + `</div>`
+    + `<span class="hero-mcu" data-testid="hero-mcu" title="${esc(s.elfPath)}">${esc(mcuBadge)}</span>`
+    + `</div>`
+    + `<div class="qa-bar" data-testid="quick-actions" role="toolbar" aria-label="クイック操作">`
+    + `<button class="qa-btn" data-testid="qa-build" title="Ninja でビルド">ビルド</button>`
+    + `<button class="qa-btn primary" data-testid="qa-build-flash" title="ビルドして書き込み">ビルド&amp;書込</button>`
+    + `<button class="qa-btn" data-testid="qa-live-toggle" title="監視を開始または停止">${ls === "running" || ls === "paused" ? "監視停止" : "監視開始"}</button>`
+    + `</div>`
+    + `</header>`;
+}
+
 function projectSection(s: SidebarState): string {
-  const empty = `<p class="empty" data-testid="project-empty"${s.projects.length === 0 ? "" : " hidden"}>.cproject なし — 対象フォルダを開いて「再検出」</p>`;
+  const empty = `<p class="empty-box" data-testid="project-empty"${s.projects.length === 0 ? "" : " hidden"}>.cproject なし — 対象フォルダを開いて「再検出」</p>`;
   const rows = s.projects.map((p) => {
     const sel = p.dir === s.selectedDir;
     return `<button class="row${sel ? " on" : ""}" data-testid="project-select" `
@@ -93,11 +132,14 @@ function buildSection(s: SidebarState): string {
     : s.buildStatus === "running" ? "ビルド中" : "待機";
   const diag = s.diagnostics.filter((d) => d.kind === "error").slice(0, 50).map((d) => {
     const payload = encodeURIComponent(JSON.stringify([{ file: d.file, line: d.line, col: d.col }]));
-    return `<a class="diag" href="command:stm32ext.openBuildDiag?${payload}">`
+    const tip = d.message ? `${d.file}:${d.line}:${d.col} — ${d.message}` : `${d.file}:${d.line}:${d.col}`;
+    return `<a class="diag" href="command:stm32ext.openBuildDiag?${payload}" title="${esc(tip)}">`
       + `${esc(d.file)}:${d.line}:${d.col}</a>`;
   }).join("");
-  return `<button data-testid="build-run" title="Ninja でビルド">ビルド</button> `
-    + `<button data-testid="build-flash" class="primary" title="ビルドして書込">ビルドして書込</button>`
+  return `<div class="ctrls">`
+    + `<button data-testid="build-run" title="Ninja でビルド">ビルド</button>`
+    + `<button data-testid="build-flash" class="primary" title="ビルドして書き込み">ビルドして書込</button>`
+    + `</div>`
     + `<p class="status"><span class="pill ${pill}" data-testid="build-pill">${label}</span>`
     + `<span class="pct" data-testid="build-pct">${s.buildPercent}%</span>`
     + `<span class="path" data-testid="build-elf" title="${esc(s.elfPath)}">${s.elfPath !== "" ? esc(basenameOf(s.elfPath)) : ""}</span>`
@@ -107,30 +149,44 @@ function buildSection(s: SidebarState): string {
 }
 
 function flashSection(s: SidebarState): string {
-  return `<button data-testid="flash-start" class="primary" title="ELF を書込">書込</button> `
+  const dupResult = s.flashResult !== "" && s.flashResult === s.flashProgress ? "" : s.flashResult;
+  return `<div class="ctrls">`
+    + `<button data-testid="flash-start" class="primary" title="ELF を書き込み">書込</button>`
     + `<button data-testid="flash-retry" title="ビルドからやり直す" hidden>再試行</button>`
+    + `</div>`
+    + `<progress max="100" value="0" data-testid="flash-bar" hidden></progress>`
     + `<div class="io">`
     + `<p class="busy" data-testid="flash-progress">${esc(s.flashProgress)}</p>`
-    + `<p class="result" data-testid="flash-result">${esc(s.flashResult)}</p>`
+    + `<p class="result" data-testid="flash-result">${esc(dupResult)}</p>`
     + `<p class="why" data-testid="flash-why"></p></div>`;
 }
 
 function liveSection(s: SidebarState): string {
-  const dot = s.liveConnected ? "ok" : "idle";
-  const dotText = s.liveConnected ? "監視中" : "停止";
-  return `<p class="status"><span class="pill ${dot}" data-testid="live-state">${dotText}</span>`
+  const ls = initialLiveState(s);
+  const dot = ls === "running" ? "ok" : ls === "error" ? "bad" : ls === "idle" ? "idle" : "run";
+  const dotText = ls === "running" ? "監視中" : ls === "paused" ? "一時停止"
+    : ls === "starting" ? "接続中" : ls === "error" ? "エラー" : "停止";
+  return `<p class="status"><span class="pill ${dot}" data-testid="live-state" data-state="${ls}">${dotText}</span>`
     + `<span class="path" data-testid="live-source" title="${esc(s.liveSource)}">${s.liveSource !== "" ? esc(basenameOf(s.liveSource)) : ""}</span>`
     + `<span class="pct" data-testid="live-hz">${s.liveHz}Hz</span>`
     + `<span class="drop" data-testid="live-drop-rate" aria-live="polite">${esc(s.liveDrop)}</span>`
     + `</p>`
     + `<div class="ctrls">`
-    + `<button data-testid="live-start" class="primary" title="監視を開始">監視開始</button> `
-    + `<button data-testid="live-stop" title="監視を停止">停止</button> `
-    + `<button data-testid="live-pause-toggle" title="一時停止と再開を切り替える">一時停止</button> `
-    + `<button data-testid="live-reconnect" title="プローブを取り直して再開">再接続</button> `
-    + `<button data-testid="live-add-watch" title="QuickPick で変数を追加">変数追加</button> `
+    + `<button data-testid="live-start" class="primary" title="監視を開始">監視開始</button>`
+    + `<button data-testid="live-stop" title="監視を停止">停止</button>`
+    + `<button data-testid="live-pause-toggle" title="一時停止と再開を切り替える">${ls === "paused" ? "再開" : "一時停止"}</button>`
+    + `<button data-testid="live-reconnect" title="プローブを取り直して再開">再接続</button>`
+    + `<button data-testid="live-add-watch" title="一覧から変数を追加">変数追加</button>`
     + `<button data-testid="live-export-csv" title="監視履歴を CSV で保存">CSV</button>`
-    + `</div><a class="btn primary" data-testid="variable-open" role="button" href="command:stm32ext.showVariables">変数をタブで開く</a><p class="why" data-testid="live-why"></p>`
+    + `</div>`
+    + `<div class="watch-box" data-testid="live-watch-box">`
+    + `<div class="watch-hdr"><span class="watch-title">監視ツリー</span><span class="badge" data-testid="live-watch-count">0</span></div>`
+    + `<ul class="watch-tree" data-testid="live-watch-tree" role="tree" aria-label="監視中の変数と構造体">`
+    + `<li class="empty-box" data-testid="live-watch-empty">監視中の変数がありません</li>`
+    + `</ul>`
+    + `</div>`
+    + `<a class="btn primary full" data-testid="variable-open" role="button" href="command:stm32ext.showVariables">変数をタブで開く</a>`
+    + `<p class="why" data-testid="live-why"></p>`
     // The host routes every user-facing failure reason through live-status
     // (text + optional detail). The pill is for the state word only, so a
     // reason can never be overwritten by it.
@@ -141,15 +197,18 @@ function liveSection(s: SidebarState): string {
 function graphSection(s: SidebarState): string {
   const rows = s.graphSeries.map((n) =>
     `<li data-name="${esc(n)}" data-visible="1"><span class="dot"></span>`
-    + `<span class="nm">${esc(n)}</span><span class="vv">—</span><span class="st">表示</span></li>`).join("");
-  return `<a class="btn primary" data-testid="graph-open" role="button" href="command:stm32ext.showGraph">グラフを開く</a>`
-  // An entry field, not a mirror of the list below: it is never seeded with the
-  // plotted names, so a caret edit cannot splice a half-typed name onto one of
-  // them and post the concatenation as a new series.
-  + `<input data-testid="graph-input" type="text" list="graph-name-list" placeholder="系列名を入力" aria-label="系列の変数名（入力して追加・削除）" title="系列名を入力して「追加」で変数ピッカー、「削除」で系列から外す">`
+    + `<span class="nm" title="${esc(n)}">${esc(n)}</span><span class="vv">—</span><span class="st">表示</span>`
+    + `<button class="rm-s" title="${esc(n)} をグラフから削除">\u00d7</button></li>`).join("");
+  return `<a class="btn primary full" data-testid="graph-open" role="button" href="command:stm32ext.showGraph">グラフを開く</a>`
+    // An entry field, not a mirror of the list below: it is never seeded with the
+    // plotted names, so a caret edit cannot splice a half-typed name onto one of
+    // them and post the concatenation as a new series.
+    + `<input data-testid="graph-input" type="text" list="graph-name-list" placeholder="系列名・構造体名を入力" aria-label="系列の変数名（入力して追加・削除）" title="変数名や構造体名を入力して追加・削除（空のまま「追加」で一覧から選択）">`
     + `<datalist id="graph-name-list" data-testid="graph-names"></datalist>`
-    + `<button data-testid="graph-add" title="変数ピッカーから系列を選ぶ">追加</button> `
-    + `<button data-testid="graph-remove" title="入力した系列名をグラフから削除">削除</button>`
+    + `<div class="ctrls">`
+    + `<button data-testid="graph-add" title="一覧から系列を選ぶ">追加</button>`
+    + `<button data-testid="graph-remove" title="入力した系列名・構造体をグラフから削除">削除</button>`
+    + `</div>`
     + `<p class="why" data-testid="graph-why"></p>`
     // The action answer, same role the live section gives live-status-text:
     // graph-why is the gate's own line and flushWhy() owns it. `msg` is what
@@ -157,14 +216,15 @@ function graphSection(s: SidebarState): string {
     // not carry a permanent gap.
     + `<p class="note msg" data-testid="graph-note" role="status" aria-live="polite"></p>`
     + `<ul class="series" data-testid="graph-series" role="list" aria-label="登録中の系列">`
-    + (rows !== "" ? rows : `<li class="empty">系列がありません</li>`)
+    + (rows !== "" ? rows : `<li class="empty-box">系列がありません</li>`)
     + `</ul>`;
 }
 
 function logSection(s: SidebarState): string {
+  const hasLog = s.logTail.trim() !== "";
   return `<div class="ctrls">`
     + `<input data-testid="log-filter" type="text" placeholder="ログを絞り込み" value="">`
-    + `<button data-testid="log-copy" title="表示中のログをクリップボードへコピー">コピー</button>`
+    + `<button data-testid="log-copy" title="表示中のログをクリップボードへコピー"${hasLog ? "" : " disabled"}>コピー</button>`
     + `<button data-testid="log-clear" title="ログを消去">消去</button>`
     + `<label class="chk"><input data-testid="log-autoscroll" type="checkbox" checked>自動スクロール</label>`
     + `</div>`
@@ -175,6 +235,7 @@ function logSection(s: SidebarState): string {
 export function renderSidebar(
   state: SidebarState = SIDEBAR_PANEL_DEFAULT_STATE,
   fontPxRaw = 15,
+  nonceRaw?: string,
 ): string {
   const body: Record<SidebarSection["id"], string> = {
     project: projectSection(state),
@@ -185,7 +246,7 @@ export function renderSidebar(
     log: logSection(state),
   };
   const sections = SIDEBAR_SECTIONS.map((s, i) =>
-    `<section data-section="${s.id}"><h2><span class="step" aria-hidden="true">${i + 1}</span>${s.title}<span class="chev" aria-hidden="true">▾</span></h2>${body[s.id]}</section>`).join("");
+    `<section data-section="${s.id}"><h2 tabindex="0" role="button" aria-expanded="true"><span class="step" aria-hidden="true">${i + 1}</span>${s.title}<span class="chev" aria-hidden="true">▾</span></h2>${body[s.id]}</section>`).join("");
   // fontPx is a pure presentation input: the host passes stm32ext.uiFontPx so
   // the size is user-adjustable, and every fixed column in the CSS is derived
   // from it. It is a parameter rather than a global read so the HTML stays a
@@ -196,98 +257,141 @@ export function renderSidebar(
   const fontPx = Number.isFinite(fontPxRaw)
     ? Math.min(16, Math.max(12, Math.round(fontPxRaw)))
     : 15;
+  const nonce = nonceRaw !== undefined && nonceRaw !== ""
+    ? nonceRaw
+    : randomBytes(16).toString("base64");
+  const safeNonce = esc(nonce);
   return `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">`
     + `<meta name="viewport" content="width=device-width, initial-scale=1.0">`
+    + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${safeNonce}';">`
     + `<title>STM32</title><style>:root{--stm32ext-ui-font:${fontPx}px}</style>${SIDEBAR_CSS}</head>`
-    + `<body><nav class="launch" aria-label="パネル">`
-    + `<a class="btn primary" data-testid="launch-build" role="button" href="command:stm32ext.showBuild">ビルドタブ</a>`
-    + `<a class="btn" data-testid="launch-variables" role="button" href="command:stm32ext.showVariables">変数タブ</a>`
-    + `<a class="btn" data-testid="launch-graph" role="button" href="command:stm32ext.showGraph">グラフタブ</a>`
-    + `<a class="btn" data-testid="launch-flash" role="button" href="command:stm32ext.flash">書込</a>`
+    + `<body>${heroHeader(state)}`
+    + `<nav class="launch" aria-label="パネル">`
+    + `<a class="btn primary" data-testid="launch-build" role="button" href="command:stm32ext.showBuild"><span class="ic" aria-hidden="true">⚙</span>ビルドタブ</a>`
+    + `<a class="btn" data-testid="launch-variables" role="button" href="command:stm32ext.showVariables"><span class="ic" aria-hidden="true">⊞</span>変数タブ</a>`
+    + `<a class="btn" data-testid="launch-graph" role="button" href="command:stm32ext.showGraph"><span class="ic" aria-hidden="true">∿</span>グラフタブ</a>`
+    + `<a class="btn" data-testid="launch-flash" role="button" href="command:stm32ext.flash"><span class="ic" aria-hidden="true">⚡</span>書込</a>`
     + `</nav>${sections}`
-    + `<script>${SIDEBAR_SCRIPT}</script>`
+    + `<script nonce="${safeNonce}">${SIDEBAR_SCRIPT}</script>`
     + `</body></html>`;
 }
 
 export const SIDEBAR_CSS = `<style>`
   // NB: keep this above renderSidebar so the <style> block is a plain
   // constant — a stray `</script>` anywhere would truncate the page.
-  // --stm32ext-ui-font is the ONLY font size, deliberately. It used to be
-  // max(vscode-font-size, uiFontPx) while the fixed columns were sized from
-  // uiFontPx alone, so a user on a 16px editor font rendered 16px text inside
-  // a 15px-sized column and the rightmost control was clipped by 5px — the
-  // same failure this sizing work was meant to end, reappearing at the
-  // default. One source, so the columns can never disagree with the text.
-  + `body{font-family:var(--vscode-font-family,sans-serif);font-size:var(--stm32ext-ui-font,15px);color:var(--vscode-foreground,#ccc);margin:0;padding:10px 10px 28px;line-height:1.5}`
-  + `.launch{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:2px 0 12px}`
-  + `.launch a.btn{margin:0;text-align:center;padding:9px 4px;border-radius:8px;border:1px solid rgba(127,127,127,.28);background:rgba(127,127,127,.1);font-weight:700;letter-spacing:.06em;transition:background .12s ease,border-color .12s ease}`
-  + `.launch a.btn:hover{background:rgba(127,127,127,.18);border-color:var(--vscode-textLink-foreground,#3794ff)}`
-  + `.launch a.btn.primary{background:var(--vscode-button-background,#0e639c);border-color:transparent}`
-  + `.launch a.btn.primary:hover{filter:brightness(1.12)}`
-  + `section{background:rgba(127,127,127,.07);border:1px solid rgba(127,127,127,.22);border-radius:10px;padding:10px 12px 12px;margin:0 0 10px}`
-  + `h2{font-size:.82em;font-weight:700;margin:0 0 8px;letter-spacing:.1em;opacity:.92;display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none}`
-  + `h2::after{content:"";flex:1 1 auto;height:1px;background:rgba(127,127,127,.25)}`
+  // --stm32ext-ui-font is the ONLY font size, deliberately. One source, so the
+  // columns can never disagree with the text.
+  + `*,*::before,*::after{box-sizing:border-box}`
+  + `body{font-family:var(--vscode-font-family,sans-serif);font-size:var(--stm32ext-ui-font,15px);color:var(--vscode-foreground,#ccc);margin:0;padding:10px 10px 28px;line-height:1.45}`
+  // Top Command Center Hero Header
+  + `.hero{background:var(--vscode-sideBarSectionHeader-background,rgba(127,127,127,.1));border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border,rgba(127,127,127,.26)));border-radius:10px;padding:9px 10px;margin:0 0 10px}`
+  + `.hero-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px}`
+  + `.hero-id{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}`
+  + `.hero-dot{width:8px;height:8px;border-radius:999px;flex:0 0 auto;background:rgba(127,127,127,.5)}`
+  + `.hero-dot.ok{background:var(--vscode-testing-iconPassed,#4fc34f);box-shadow:0 0 0 2px rgba(79,195,79,.22)}`
+  + `.hero-dot.bad{background:var(--vscode-testing-iconFailed,#f14c4c)}`
+  + `.hero-dot.run{background:var(--vscode-testing-iconQueued,#e2c000)}`
+  + `.hero-proj{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}`
+  + `.hero-mcu{flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--vscode-editor-font-family,monospace);font-size:.82em;padding:1px 7px;border-radius:999px;background:var(--vscode-badge-background,rgba(127,127,127,.2));color:var(--vscode-badge-foreground,var(--vscode-foreground,#ccc));border:1px solid var(--vscode-contrastBorder,transparent)}`
+  + `.qa-bar{display:grid;grid-template-columns:1fr 1.25fr 1fr;gap:6px}`
+  + `.qa-btn{margin:0;padding:6px 6px;min-height:30px;font-size:.88em;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}`
+  // Segmented Tab Launcher
+  + `.launch{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 0 10px}`
+  + `.launch a.btn{display:flex;align-items:center;justify-content:center;gap:5px;margin:0;text-align:center;padding:7px 6px;border-radius:8px;border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border,rgba(127,127,127,.28)));background:var(--vscode-editorWidget-background,rgba(127,127,127,.08));color:var(--vscode-foreground,#ccc);font-weight:600;font-size:.9em;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s ease,border-color .12s ease}`
+  + `.launch a.btn .ic{opacity:.82;font-size:.95em;flex:0 0 auto}`
+  + `.launch a.btn:hover{background:var(--vscode-list-hoverBackground,rgba(127,127,127,.18));border-color:var(--vscode-focusBorder,var(--vscode-textLink-foreground,#3794ff))}`
+  + `.launch a.btn.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border-color:var(--vscode-contrastBorder,transparent)}`
+  + `.launch a.btn.primary:hover{background:var(--vscode-button-hoverBackground,#1177bb)}`
+  // Sections
+  + `section{background:var(--vscode-editorWidget-background,rgba(127,127,127,.06));border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border,rgba(127,127,127,.22)));border-radius:10px;padding:10px 11px 11px;margin:0 0 10px}`
+  + `h2{font-size:.82em;font-weight:700;margin:0 0 8px;letter-spacing:.08em;opacity:.92;display:flex;align-items:center;gap:7px;cursor:pointer;user-select:none;border-radius:6px;padding:2px 2px}`
+  + `h2:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4);outline-offset:2px}`
+  + `h2::after{content:"";flex:1 1 auto;height:1px;background:var(--vscode-panel-border,rgba(127,127,127,.25))}`
   + `h2 .chev{font-size:.9em;opacity:.65;transition:transform .14s ease}`
   + `section[data-collapsed="1"] h2{margin-bottom:0}`
   + `section[data-collapsed="1"] h2 .chev{transform:rotate(-90deg)}`
   + `section[data-collapsed="1"] > :not(h2){display:none}`
-  + `.rm-s{margin:0;padding:0 6px;min-height:20px;line-height:1.2;font-size:.85em;border-radius:999px;background:transparent;opacity:.6}`
+  + `.rm-s{margin:0;padding:0 6px;min-height:20px;line-height:1.2;font-size:.85em;border-radius:999px;background:transparent;color:inherit;opacity:.65;flex:0 0 auto}`
   + `.rm-s:hover{opacity:1;background:rgba(241,76,76,.22);color:var(--vscode-testing-iconFailed,#f14c4c)}`
-  + `.step{display:inline-flex;align-items:center;justify-content:center;min-width:1.4em;height:1.4em;padding:0 .35em;border-radius:999px;background:var(--vscode-textLink-foreground,#3794ff);color:#fff;font-size:.85em;font-weight:700;line-height:1}`
+  + `.step{display:inline-flex;align-items:center;justify-content:center;min-width:1.45em;height:1.45em;padding:0 .35em;border-radius:999px;background:var(--vscode-badge-background,#0e639c);color:var(--vscode-badge-foreground,#fff);font-size:.84em;font-weight:700;line-height:1}`
+  + `.badge{display:inline-flex;align-items:center;justify-content:center;min-width:1.4em;padding:0 6px;border-radius:999px;background:var(--vscode-badge-background,#0e639c);color:var(--vscode-badge-foreground,#fff);font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;font-size:.8em;font-weight:700}`
+  + `a.btn{display:inline-block;margin:0 4px 4px 0;padding:5px 12px;border-radius:6px;border:1px solid var(--vscode-contrastBorder,transparent);background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);text-decoration:none;text-align:center;transition:background .12s ease}`
+  + `a.btn:hover{background:var(--vscode-button-secondaryHoverBackground,rgba(127,127,127,.28))}`
   + `a.btn.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}`
-  + `.ctrls{display:flex;flex-wrap:wrap;gap:0}`
+  + `a.btn.primary:hover{background:var(--vscode-button-hoverBackground,#1177bb)}`
+  + `a.btn.full{display:block;width:100%;margin:6px 0 4px}`
+  + `.ctrls{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 4px}`
   // Tap target: 28px, so every section control clears the platform minimum.
-  + `button{font:inherit;margin:0 4px 4px 0;padding:5px 12px;min-height:28px;border-radius:6px;border:1px solid transparent;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);cursor:pointer;transition:filter .12s ease}`
-  + `button:hover:not(:disabled){filter:brightness(1.15)}`
+  + `button{font:inherit;margin:0;padding:5px 10px;min-height:28px;border-radius:6px;border:1px solid var(--vscode-contrastBorder,transparent);background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);cursor:pointer;transition:background .12s ease}`
+  + `button:hover:not(:disabled){background:var(--vscode-button-secondaryHoverBackground,rgba(127,127,127,.28))}`
   + `button:disabled{opacity:.45;cursor:default}`
   + `button.primary{background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}`
-  + `button.row{display:block;width:100%;text-align:left;background:transparent;border:none;padding:3px 6px;border-radius:6px}`
-  + `button.row:hover{background:rgba(127,127,127,.14)}`
-  + `button.row.on{font-weight:700;background:rgba(127,127,127,.14);box-shadow:inset 2px 0 0 var(--vscode-textLink-foreground,#3794ff)}`
-  + `.rows{margin-bottom:4px}`
+  + `button.primary:hover:not(:disabled){background:var(--vscode-button-hoverBackground,#1177bb)}`
+  + `button.row{display:block;width:100%;text-align:left;background:transparent;border:1px solid transparent;padding:4px 7px;border-radius:6px;margin:0 0 2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
+  + `button.row:hover{background:var(--vscode-list-hoverBackground,rgba(127,127,127,.14))}`
+  + `button.row.on{font-weight:700;background:var(--vscode-list-activeSelectionBackground,rgba(127,127,127,.16));box-shadow:inset 2px 0 0 var(--vscode-textLink-foreground,#3794ff)}`
+  + `.rows{margin-bottom:6px}`
   + `p{margin:3px 0}`
   + `.empty,.warn{opacity:.7}`
-  + `.why{opacity:.7;font-size:.92em;min-height:1em}`
-  + `.note{opacity:.85;font-size:.94em}`
-  + `.msg{margin:3px 0;font-size:.95em}`
+  + `.empty-box{opacity:.72;font-size:.9em;padding:7px 9px;border-radius:7px;border:1px dashed var(--vscode-panel-border,rgba(127,127,127,.3));background:rgba(127,127,127,.04);text-align:center;list-style:none}`
+  + `.why{opacity:.75;font-size:.9em;min-height:1em}`
+  + `.note{opacity:.88;font-size:.92em}`
+  + `.msg{margin:3px 0;font-size:.93em}`
   + `p.msg:empty, p.detail:empty{display:none}`
-  + `.detail{margin:2px 0 3px;opacity:.75;font-size:.92em;white-space:pre-wrap}`
-  + `.status{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}`
-  + `.pill{font-weight:700;font-size:.86em;padding:2px 10px;border-radius:999px;background:rgba(127,127,127,.16)}`
+  + `.detail{margin:2px 0 3px;opacity:.78;font-size:.9em;white-space:pre-wrap}`
+  + `.status{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:6px 0}`
+  + `.pill{font-weight:700;font-size:.84em;padding:2px 9px;border-radius:999px;background:rgba(127,127,127,.16);border:1px solid var(--vscode-contrastBorder,transparent)}`
   + `@keyframes stm32pulse{0%,100%{opacity:1}50%{opacity:.55}}`
   + `.pill.ok{color:var(--vscode-testing-iconPassed,#4fc34f);background:rgba(56,138,52,.18);box-shadow:0 0 0 1px rgba(79,195,79,.28)}`
-  + `.pill.run{animation:stm32pulse 1.4s ease-in-out infinite}`
-  + `button:active:not(:disabled),a.btn:active{transform:translateY(1px)}`
   + `.pill.bad{color:var(--vscode-testing-iconFailed,#f14c4c);background:rgba(241,76,76,.16)}`
   + `.pill.run{color:var(--vscode-testing-iconQueued,#e2c000);background:rgba(204,167,0,.16)}`
-  + `.pill.idle{opacity:.65;font-weight:400}`
-  + `.pct,.drop,.path{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;opacity:.8;font-size:.94em}`
+  + `.pill.idle{opacity:.7;font-weight:400}`
+  + `@media (prefers-reduced-motion: no-preference){.pill.run,.hero-dot.run{animation:stm32pulse 1.4s ease-in-out infinite}button:active:not(:disabled),a.btn:active{transform:translateY(1px)}}`
+  + `.pct,.drop,.path{font-family:var(--vscode-editor-font-family,monospace);font-variant-numeric:tabular-nums;opacity:.82;font-size:.92em}`
   + `.path{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
-  + `progress{width:100%;height:5px;border-radius:999px;overflow:hidden}`
+  + `progress{width:100%;height:5px;border-radius:999px;overflow:hidden;margin:3px 0}`
   + `progress::-webkit-progress-bar{background:rgba(127,127,127,.18);border-radius:999px}`
-  + `progress::-webkit-progress-value{background:var(--vscode-textLink-foreground,#3794ff);border-radius:999px}`
-  + `progress::-moz-progress-bar{background:var(--vscode-textLink-foreground,#3794ff);border-radius:999px}`
+  + `progress::-webkit-progress-value{background:var(--vscode-progressBar-background,var(--vscode-textLink-foreground,#3794ff));border-radius:999px}`
+  + `progress::-moz-progress-bar{background:var(--vscode-progressBar-background,var(--vscode-textLink-foreground,#3794ff));border-radius:999px}`
   + `.diags{margin-top:4px;max-height:120px;overflow:auto}`
-  + `.diag{display:block;font-family:var(--vscode-editor-font-family,monospace);font-size:.9em;color:var(--vscode-textLink-foreground,#3794ff);text-decoration:none}`
-  + `.busy{opacity:.7}.result{white-space:pre-wrap}`
-  + `label.chk{display:inline-flex;align-items:center;gap:3px;font-size:.9em;opacity:.8;margin:0 6px 4px 0}`
+  + `.diag{display:block;font-family:var(--vscode-editor-font-family,monospace);font-size:.88em;color:var(--vscode-textLink-foreground,#3794ff);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 0}`
+  + `.diag:hover{text-decoration:underline}`
+  + `.busy{opacity:.78}.result{white-space:pre-wrap}`
+  + `label.chk{display:inline-flex;align-items:center;gap:4px;font-size:.88em;opacity:.84;margin:0 2px}`
   + `label.chk input{width:auto;margin:0}`
-  + `input{background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border:1px solid var(--vscode-input-border,rgba(128,128,128,.35));border-radius:6px;padding:5px 7px;font:inherit;box-sizing:border-box;width:100%;margin:2px 0}`
+  + `input{background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);border:1px solid var(--vscode-contrastBorder,var(--vscode-input-border,rgba(128,128,128,.35)));border-radius:6px;padding:5px 7px;font:inherit;width:100%;margin:2px 0}`
   + `input:focus{border-color:var(--vscode-focusBorder,#007fd4);outline:none}`
-  + `a.btn{display:inline-block;margin:0 4px 4px 0;padding:4px 12px;border-radius:6px;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);text-decoration:none;transition:filter .12s ease}`
-  + `a.btn:hover{filter:brightness(1.15)}`
+  // Inline Live Watch Struct Tree
+  + `.watch-box{margin:7px 0 4px}`
+  + `.watch-hdr{display:flex;align-items:center;justify-content:space-between;margin:0 0 4px}`
+  + `.watch-title{font-size:.82em;font-weight:700;opacity:.78;letter-spacing:.04em}`
+  + `ul.watch-tree{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px;max-height:240px;overflow:auto}`
+  + `.wt-row{display:flex;align-items:center;gap:5px;font-family:var(--vscode-editor-font-family,monospace);font-size:.9em;padding:3px 6px;padding-left:calc(6px + var(--depth,0) * 12px);border-radius:5px;background:rgba(127,127,127,.06);border:1px solid var(--vscode-contrastBorder,rgba(127,127,127,.14))}`
+  + `.wt-group{cursor:pointer;user-select:none;font-weight:600;background:rgba(127,127,127,.11)}`
+  + `.wt-group:hover{background:var(--vscode-list-hoverBackground,rgba(127,127,127,.18))}`
+  + `.wt-chev{flex:0 0 auto;width:1em;text-align:center;opacity:.75;font-size:.9em}`
+  + `.wt-nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
+  + `.wt-meta{flex:0 1 auto;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.7;font-size:.84em;font-weight:400}`
+  + `.wt-val{flex:0 0 auto;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:600;color:var(--vscode-charts-green,var(--vscode-textPreformat-foreground,inherit))}`
+  + `.wt-plot{flex:0 0 auto;min-height:20px;padding:0 5px;font-size:.8em;border-radius:4px;background:transparent;opacity:.65}`
+  + `.wt-plot:hover{opacity:1;background:rgba(127,127,127,.22)}`
+  + `.wt-plot.on{opacity:1;color:var(--vscode-textLink-foreground,#3794ff);background:rgba(55,148,255,.16)}`
+  // Graph Series List
   + `ul.series{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}`
-  + `ul.series li{display:flex;gap:8px;align-items:center;font-family:var(--vscode-editor-font-family,monospace);font-size:.95em;padding:4px 8px;background:rgba(127,127,127,.08);border:1px solid rgba(127,127,127,.18);border-radius:6px}`
+  + `ul.series li{display:flex;gap:6px;align-items:center;font-family:var(--vscode-editor-font-family,monospace);font-size:.92em;padding:4px 7px;background:rgba(127,127,127,.08);border:1px solid var(--vscode-contrastBorder,rgba(127,127,127,.18));border-radius:6px}`
+  + `ul.series li.empty-box{display:block;font-family:var(--vscode-font-family,sans-serif)}`
   + `ul.series li[data-visible="0"]{opacity:.5}`
   + `.dot{width:9px;height:9px;border-radius:3px;flex:0 0 auto;background:var(--vscode-textLink-foreground,#3794ff)}`
-  + `.nm{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
-  + `.vv{font-variant-numeric:tabular-nums;font-weight:600}`
-  + `.st{opacity:.7;font-size:.86em;padding:1px 8px;border-radius:999px;background:rgba(127,127,127,.16)}`
-  + `pre{background:rgba(127,127,127,.08);border:1px solid rgba(127,127,127,.18);border-radius:8px;padding:8px;overflow:auto;box-sizing:border-box;max-height:150px;font-family:var(--vscode-editor-font-family,monospace);font-size:.88em;margin:0}`
-  + `button:focus-visible,input:focus-visible,a.btn:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4)}`
-  + `::-webkit-scrollbar{width:10px;height:10px}`
+  + `.nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}`
+  + `.vv{flex:0 0 auto;font-variant-numeric:tabular-nums;font-weight:600}`
+  + `.st{flex:0 0 auto;opacity:.75;font-size:.84em;padding:1px 7px;border-radius:999px;background:rgba(127,127,127,.16)}`
+  + `pre{background:rgba(127,127,127,.08);border:1px solid var(--vscode-contrastBorder,rgba(127,127,127,.18));border-radius:8px;padding:8px;overflow:auto;max-height:150px;font-family:var(--vscode-editor-font-family,monospace);font-size:.86em;margin:4px 0 0}`
+  + `button:focus-visible,input:focus-visible,a.btn:focus-visible,.wt-group:focus-visible{outline:1px solid var(--vscode-focusBorder,#007fd4);outline-offset:1px}`
+  + `::-webkit-scrollbar{width:8px;height:8px}`
   + `::-webkit-scrollbar-thumb{background:rgba(127,127,127,.35);border-radius:999px;border:2px solid transparent;background-clip:content-box}`
   + `::-webkit-scrollbar-track{background:transparent}`
+  // Narrow sidebar responsive layout (240px–280px)
+  + `@media (max-width:280px){body{padding:8px 8px 24px}.hero{padding:7px 8px}.qa-bar{gap:4px}.qa-btn{padding:5px 4px;font-size:.84em}.launch{gap:4px}.launch a.btn{padding:6px 4px;font-size:.86em;gap:3px}section{padding:8px 9px 10px}ul.series li{gap:5px;padding:4px 6px}.st{display:none}}`
   + `</style>`;
 
 // The webview program. Kept as an array of lines (not one concatenated blob)
@@ -300,17 +404,12 @@ export const SIDEBAR_SCRIPT: string = [
   "const setText = (node, t) => { if (node && node.textContent !== t) node.textContent = t; };",
   "const LOG_MAX = " + SIDEBAR_LOG_MAX_LINES + ";",
   // Shared hierarchy logic (src/live/namePath.js): one definition of `.`/`[`
-  // boundaries for host and panels. Spread as lines — the array is joined
-  // with newlines at module load, so hoisted `function` declarations land in
-  // the same script scope as every caller below.
+  // boundaries for host and panels.
   ...NAME_PATH_JS.split("\n"),
-  // Datalist depth sized off measured reality: the resolver reports ~355
-  // leaves for unit_omni3 before arrays (more after), so 5000 options leave
-  // headroom for 10x growth instead of silently hiding later members.
   "const MAX_OPTIONS = 5000;",
   "",
   "// ------------------------------------------------------------------ decode",
-  "// spec 3.4. One place, reused by the graph section's value column.",
+  "// spec 3.4. One place, reused by the inline watch tree and graph series.",
   "const HEX = /^\\s*0x([0-9a-fA-F]+)\\s*$/;",
   "const F_BUF = new ArrayBuffer(8), F_U8 = new Uint8Array(F_BUF), F_DV = new DataView(F_BUF);",
   "const UTF8_DEC = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;",
@@ -352,7 +451,7 @@ export const SIDEBAR_SCRIPT: string = [
   "    const want = BigInt.asUintN(bits, v);",
   "    for (let i = 0; i < en.length; i += 1) { if (BigInt.asUintN(bits, BigInt(en[i].value)) === want) return { text: en[i].name, input: en[i].name, num: Number(want) }; }",
   "    const shown = (m && m.signed) ? BigInt.asIntN(bits, want) : want;",
-  "    return { text: shown.toString(10) + ' (unknown)', input: shown.toString(10), num: Number(shown) };",
+  "    return { text: shown.toString(10) + ' (不明)', input: shown.toString(10), num: Number(shown) };",
   "  }",
   "  if (kind === 'string') {",
   "    let n = size; if (m && m.length > 0 && m.length < n) n = m.length;",
@@ -367,17 +466,30 @@ export const SIDEBAR_SCRIPT: string = [
   "};",
   "",
   "// ------------------------------------------------------------------- state",
-  "const st = { live: 'idle', build: 'idle', buildPhase: '', flash: '', flashBusy: null, project: '', elf: '' };",
-  // Survives without a table because two reachable consumers read it: the
-  // graph section's decoded 最新値 column and the graph input's completion list.
-  "const meta = new Map();",   // leaf name -> LeafMeta
-  "const shown = new Map();   // name+value memo: BigInt churn at 100Hz is waste",
-  "const series = new Map();   // name -> {visible, color}, mirrors the graph panel",
-  "const lastValue = new Map(); // name -> last decoded text for the series list",
-  "const watched = new Set(); // host is the authority (live-watchlist)",
+  "const initLivePill = el('live-state');",
+  "const initLiveState = (initLivePill && initLivePill.dataset && initLivePill.dataset.state) || 'idle';",
+  "const st = { live: initLiveState, build: 'idle', buildPhase: '', flash: '', flashBusy: null, project: '', elf: '' };",
+  "const meta = new Map();      // leaf name -> LeafMeta",
+  "const treeInfo = new Map();  // group/leaf path -> { type, kind }",
+  "const shown = new Map();     // name+value memo: BigInt churn at 100Hz is waste",
+  "const series = new Map();    // name -> {visible, color}, mirrors the graph panel",
+  "const lastValue = new Map(); // name -> last decoded text (shared by watch tree & series)",
+  "const watched = new Set();   // host is the authority (live-watchlist)",
+  "const watchValEls = new Map();   // leaf path -> value <span> in watch tree",
+  "const watchMetaEls = new Map();  // group path -> summary <span> in watch tree",
+  "const watchGroupLeaves = new Map(); // group path -> array of leaf paths under it",
   "let logBuf = [];",
   "let logFilter = '';",
   "let logPinned = true;",
+  "",
+  "const savedState = (vscode && typeof vscode.getState === 'function' ? vscode.getState() : null) || {};",
+  "const collapsedSec = Object.assign({}, savedState.collapsed || {});",
+  "const watchExpanded = Object.assign({}, savedState.watchExpanded || {});",
+  "const saveViewState = () => {",
+  "  if (vscode && typeof vscode.setState === 'function') {",
+  "    vscode.setState({ collapsed: collapsedSec, watchExpanded: watchExpanded });",
+  "  }",
+  "};",
   "",
   "const show = (s) => {",
   "  const k = s.name + '\\u0000' + s.value;",
@@ -393,12 +505,14 @@ export const SIDEBAR_SCRIPT: string = [
   "// ------------------------------------------------------------------- gates",
   "const base = new Map();    // button -> its always-on tooltip",
   "const reasons = new Map(); // sink id -> why-this-section-is-blocked lines",
+  "const pending = new Set(); // optimistic double-click guard",
   "qa('button').forEach((b) => base.set(b, b.title || ''));",
   "const clearWhy = (sink) => { reasons.set(sink, []); };",
   "const gate = (id, on, reason, sink) => {",
   "  const b = el(id);",
   "  if (!b) return;",
-  "  b.disabled = !on;",
+  "  const allow = on && !pending.has(id);",
+  "  b.disabled = !allow;",
   "  const t = on ? (base.get(b) || '') : reason;",
   "  if (b.title !== t) b.title = t;",
   "  if (!on && reason) { const a = reasons.get(sink) || []; a.push(reason); reasons.set(sink, a); }",
@@ -410,52 +524,236 @@ export const SIDEBAR_SCRIPT: string = [
   "    setText(el(id), uniq.join(' / '));",
   "  });",
   "};",
+  "const lockAction = (ids) => {",
+  "  for (let i = 0; i < ids.length; i += 1) {",
+  "    const id = ids[i];",
+  "    if (pending.has(id)) return false;",
+  "  }",
+  "  for (let i = 0; i < ids.length; i += 1) {",
+  "    const id = ids[i];",
+  "    pending.add(id);",
+  "    const b = el(id);",
+  "    if (b) b.disabled = true;",
+  "  }",
+  "  if (typeof setTimeout === 'function') {",
+  "    setTimeout(() => {",
+  "      let changed = false;",
+  "      for (let i = 0; i < ids.length; i += 1) { if (pending.delete(ids[i])) changed = true; }",
+  "      if (changed) { applyBuild(); applyFlash(); applyLive(); }",
+  "    }, 1200);",
+  "  }",
+  "  return true;",
+  "};",
+  "const clearPending = (ids) => {",
+  "  for (let i = 0; i < ids.length; i += 1) pending.delete(ids[i]);",
+  "};",
   "",
   "const gi = el('graph-input');",
   "const lf = el('log-filter');",
   "const la = el('log-autoscroll');",
-  "let lfTimer = 0;",
   "",
-"// Name completion for the graph input, fed from the live-types index.",
-"// Every leaf plus the struct nodes above it: `drive.controller` is a valid",
-"// graph target (the host expands it to its leaves), so hiding the groups",
-"// made the picker look incapable of something it does.",
-"// The membership set is a Set, not a plain object: a C symbol called",
-"// `constructor` or `toString` would hit Object.prototype and vanish from the",
-"// candidates without a trace.",
-"const fillNameList = () => {",
-"  const box = el('graph-names');",
-"  if (!box) return;",
-"  while (box.firstChild) box.removeChild(box.firstChild);",
-"  const cands = npCandidates(Array.from(meta.keys()));",
-"  const seen = new Set();",
-"  const out = [];",
-"  const push = (v) => { if (v !== '' && !seen.has(v)) { seen.add(v); out.push(v); } };",
-"  for (let i = 0; i < cands.length; i += 1) push(cands[i]);",
-"  for (let i = 0; i < cands.length; i += 1) push(npLastSegment(cands[i]));",
-"  const n = Math.min(out.length, MAX_OPTIONS);",
-"  for (let i = 0; i < n; i += 1) {",
-"    const o = document.createElement('option');",
-"    o.setAttribute('value', out[i]);",
-"    box.appendChild(o);",
-"  }",
+  "// Name completion for the graph input, fed from the live-types index.",
+  "const fillNameList = () => {",
+  "  const box = el('graph-names');",
+  "  if (!box) return;",
+  "  while (box.firstChild) box.removeChild(box.firstChild);",
+  "  const cands = npCandidates(Array.from(meta.keys()));",
+  "  const seen = new Set();",
+  "  const out = [];",
+  "  const push = (v) => { if (v !== '' && !seen.has(v)) { seen.add(v); out.push(v); } };",
+  "  for (let i = 0; i < cands.length; i += 1) push(cands[i]);",
+  "  for (let i = 0; i < cands.length; i += 1) push(npLastSegment(cands[i]));",
+  "  const n = Math.min(out.length, MAX_OPTIONS);",
+  "  for (let i = 0; i < n; i += 1) {",
+  "    const o = document.createElement('option');",
+  "    o.setAttribute('value', out[i]);",
+  "    box.appendChild(o);",
+  "  }",
   "};",
   "",
-  // The sidebar keeps no table, so live-types only has to leave `meta` behind:
-  // it is what the graph section decodes a series value with, and what the
-  // graph input offers as completion. The rows themselves are the editor-area
-  // variable tab's job (variablePanel.ts), which renders the same index.
-  "const applyTypes = (index) => {",
-  "  meta.clear(); shown.clear();",
+  "const indexTreeNode = (node, prefix) => {",
+  "  if (!node || typeof node !== 'object') return;",
+  "  const kids = Array.isArray(node.children) ? node.children : [];",
+  "  const p = typeof node.path === 'string' && node.path !== '' ? node.path : prefix;",
+  "  if (p !== '') {",
+  "    const rawType = typeof node.type === 'string' ? node.type : '';",
+  "    const cleanType = rawType.indexOf('<anonymous>') >= 0 ? '' : rawType;",
+  "    treeInfo.set(p, { type: cleanType, kind: String(node.kind || (kids.length > 0 ? 'struct' : 'scalar')) });",
+  "  }",
+  "  for (let i = 0; i < kids.length; i += 1) {",
+  "    const c = kids[i];",
+  "    if (!c || typeof c !== 'object') continue;",
+  "    const cp = typeof c.path === 'string' && c.path !== '' ? c.path",
+  "      : (p !== '' ? p + '.' + String(c.name || '') : String(c.name || ''));",
+  "    indexTreeNode(c, cp);",
+  "  }",
+  "};",
+  "",
+  "const applyTypes = (index, tree) => {",
+  "  meta.clear(); treeInfo.clear(); shown.clear();",
   "  if (index && typeof index === 'object') for (const k of Object.keys(index)) meta.set(k, index[k]);",
+  "  if (tree && typeof tree === 'object') {",
+  "    const kids = Array.isArray(tree.children) ? tree.children : [];",
+  "    for (let i = 0; i < kids.length; i += 1) {",
+  "      const c = kids[i];",
+  "      if (!c || typeof c !== 'object') continue;",
+  "      const cp = typeof c.path === 'string' && c.path !== '' ? c.path : String(c.name || '');",
+  "      indexTreeNode(c, cp);",
+  "    }",
+  "  }",
   "  fillNameList();",
+  "  renderWatchTree();",
+  "};",
+  "",
+  "// ------------------------------------------------------- inline watch tree",
+  "const isPlottedPath = (p) => {",
+  "  if (series.has(p)) return true;",
+  "  let hit = false;",
+  "  series.forEach((_, k) => { if (!hit && npIsUnder(k, p)) hit = true; });",
+  "  return hit;",
+  "};",
+  "const groupSummaryText = (gPath, leaves) => {",
+  "  const info = treeInfo.get(gPath);",
+  "  const vals = [];",
+  "  for (let i = 0; i < leaves.length && vals.length < 2; i += 1) {",
+  "    const v = lastValue.get(leaves[i]);",
+  "    if (v !== undefined) vals.push(npLastSegment(leaves[i]) + ':' + v);",
+  "  }",
+  "  if (vals.length > 0) return '{' + vals.join(', ') + (leaves.length > 2 ? ', …' : '') + '}';",
+  "  return (info && info.type ? info.type + ' ' : '') + '(' + leaves.length + ')';",
+  "};",
+  "const paintWatchValue = (name) => {",
+  "  const vEl = watchValEls.get(name);",
+  "  const t = lastValue.get(name) || '—';",
+  "  if (vEl && vEl.textContent !== t) vEl.textContent = t;",
+  "  const ancs = npAncestorsOf(name);",
+  "  for (let i = 0; i < ancs.length; i += 1) {",
+  "    const gEl = watchMetaEls.get(ancs[i]);",
+  "    const gl = watchGroupLeaves.get(ancs[i]);",
+  "    if (gEl && gl) setText(gEl, groupSummaryText(ancs[i], gl));",
+  "  }",
+  "};",
+  "const toggleWatchPlot = (path) => {",
+  "  const matched = [];",
+  "  series.forEach((_, k) => { if (npIsUnder(k, path)) matched.push(k); });",
+  "  if (matched.length > 0) {",
+  "    for (let i = 0; i < matched.length; i += 1) post('graph-remove', { name: matched[i] });",
+  "  } else {",
+  "    post('var-pick', { query: path });",
+  "  }",
+  "};",
+  "const renderWatchTree = () => {",
+  "  const box = el('live-watch-tree');",
+  "  setText(el('live-watch-count'), String(watched.size));",
+  "  if (!box) return;",
+  "  while (box.firstChild) box.removeChild(box.firstChild);",
+  "  watchValEls.clear(); watchMetaEls.clear(); watchGroupLeaves.clear();",
+  "  if (watched.size === 0) {",
+  "    const li = document.createElement('li');",
+  "    li.className = 'empty-box';",
+  "    li.dataset.testid = 'live-watch-empty';",
+  "    li.textContent = '監視中の変数がありません';",
+  "    box.appendChild(li);",
+  "    return;",
+  "  }",
+  "  const leaves = Array.from(watched).sort(npComparePath);",
+  "  // Build group -> direct/all leaves mapping.",
+  "  const groupMap = new Map();",
+  "  const rootItems = [];",
+  "  const seenNodes = new Set();",
+  "  for (let i = 0; i < leaves.length; i += 1) {",
+  "    const leaf = leaves[i];",
+  "    const ancs = npAncestorsOf(leaf);",
+  "    for (let a = 0; a < ancs.length; a += 1) {",
+  "      const g = ancs[a];",
+  "      let arr = groupMap.get(g);",
+  "      if (!arr) { arr = []; groupMap.set(g, arr); }",
+  "      arr.push(leaf);",
+  "    }",
+  "  }",
+  "  // Build parent -> child node list for recursive rendering.",
+  "  const childrenOf = new Map();",
+  "  const addChild = (parent, childPath, isGroup) => {",
+  "    const key = parent + '\\u0000' + childPath;",
+  "    if (seenNodes.has(key)) return;",
+  "    seenNodes.add(key);",
+  "    if (parent === '') { rootItems.push({ path: childPath, isGroup: isGroup }); return; }",
+  "    let arr = childrenOf.get(parent);",
+  "    if (!arr) { arr = []; childrenOf.set(parent, arr); }",
+  "    arr.push({ path: childPath, isGroup: isGroup });",
+  "  };",
+  "  for (let i = 0; i < leaves.length; i += 1) {",
+  "    const leaf = leaves[i];",
+  "    const ancs = npAncestorsOf(leaf);",
+  "    for (let a = 0; a < ancs.length; a += 1) {",
+  "      addChild(a === 0 ? '' : ancs[a - 1], ancs[a], true);",
+  "    }",
+  "    addChild(ancs.length > 0 ? ancs[ancs.length - 1] : '', leaf, false);",
+  "  }",
+  "  const renderNode = (item, depth) => {",
+  "    const li = document.createElement('li');",
+  "    li.setAttribute('role', 'treeitem');",
+  "    li.dataset.path = item.path;",
+  "    li.style['--depth'] = String(depth);",
+  "    const plotted = isPlottedPath(item.path);",
+  "    if (item.isGroup) {",
+  "      const expanded = !!watchExpanded[item.path];",
+  "      const gl = groupMap.get(item.path) || [];",
+  "      watchGroupLeaves.set(item.path, gl);",
+  "      li.className = 'wt-row wt-group';",
+  "      li.dataset.group = '1';",
+  "      li.setAttribute('tabindex', '0');",
+  "      li.setAttribute('aria-expanded', expanded ? 'true' : 'false');",
+  "      const chev = document.createElement('span');",
+  "      chev.className = 'wt-chev'; chev.textContent = expanded ? '▾' : '▸';",
+  "      const nm = document.createElement('span');",
+  "      nm.className = 'wt-nm'; nm.textContent = npLastSegment(item.path); nm.title = item.path;",
+  "      const mt = document.createElement('span');",
+  "      mt.className = 'wt-meta'; mt.textContent = groupSummaryText(item.path, gl);",
+  "      watchMetaEls.set(item.path, mt);",
+  "      const plt = document.createElement('button');",
+  "      plt.className = 'wt-plot' + (plotted ? ' on' : '');",
+  "      plt.dataset.testid = 'watch-plot';",
+  "      plt.dataset.path = item.path;",
+  "      plt.textContent = plotted ? '∿' : '+∿';",
+  "      plt.title = plotted ? (item.path + ' をグラフから削除') : (item.path + ' をグラフに追加');",
+  "      plt.addEventListener('click', (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); toggleWatchPlot(item.path); });",
+  "      const onToggle = () => { watchExpanded[item.path] = !watchExpanded[item.path]; saveViewState(); renderWatchTree(); };",
+  "      li.addEventListener('click', onToggle);",
+  "      li.addEventListener('keydown', (ev) => { if (ev && (ev.key === 'Enter' || ev.key === ' ')) { if (ev.preventDefault) ev.preventDefault(); onToggle(); } });",
+  "      li.appendChild(chev); li.appendChild(nm); li.appendChild(mt); li.appendChild(plt);",
+  "      box.appendChild(li);",
+  "      if (expanded) {",
+  "        const kids = childrenOf.get(item.path) || [];",
+  "        for (let k = 0; k < kids.length; k += 1) renderNode(kids[k], depth + 1);",
+  "      }",
+  "    } else {",
+  "      li.className = 'wt-row wt-leaf';",
+  "      const m = meta.get(item.path);",
+  "      const nm = document.createElement('span');",
+  "      nm.className = 'wt-nm'; nm.textContent = npLastSegment(item.path);",
+  "      nm.title = item.path + (m && m.type ? ' (' + m.type + ')' : '');",
+  "      const vv = document.createElement('span');",
+  "      vv.className = 'wt-val'; vv.dataset.watchVal = item.path;",
+  "      vv.textContent = lastValue.get(item.path) || '—';",
+  "      watchValEls.set(item.path, vv);",
+  "      const plt = document.createElement('button');",
+  "      plt.className = 'wt-plot' + (plotted ? ' on' : '');",
+  "      plt.dataset.testid = 'watch-plot';",
+  "      plt.dataset.path = item.path;",
+  "      plt.textContent = plotted ? '∿' : '+∿';",
+  "      plt.title = plotted ? (item.path + ' をグラフから削除') : (item.path + ' をグラフに追加');",
+  "      plt.addEventListener('click', (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); toggleWatchPlot(item.path); });",
+  "      li.appendChild(nm); li.appendChild(vv); li.appendChild(plt);",
+  "      box.appendChild(li);",
+  "    }",
+  "  };",
+  "  for (let i = 0; i < rootItems.length; i += 1) renderNode(rootItems[i], 0);",
   "};",
   "",
   "// ------------------------------------------------------------------ series",
   "// Batches arrive at display rate but a slow tick must never backlog: only",
   "// the newest sample per name is kept, and painting runs at most 10/s.",
-  "// Without a timer (tests) the flush is synchronous, so assertions observe",
-  "// the same end state as the live panel.",
   "const staged = new Map();",
   "let sampleFlushAt = 0;",
   "let sampleTimer = 0;",
@@ -464,19 +762,25 @@ export const SIDEBAR_SCRIPT: string = [
   "  sampleTimer = 0;",
   "  sampleFlushAt = Date.now();",
   "  staged.forEach((s) => {",
-  "    if (series.has(s.name)) {",
+  "    const inSeries = series.has(s.name);",
+  "    const inWatch = watched.has(s.name);",
+  "    if (inSeries || inWatch) {",
   "      const t = show(s);",
-  "      if (lastValue.get(s.name) !== t) { lastValue.set(s.name, t); paintSeriesValue(s.name); }",
+  "      if (lastValue.get(s.name) !== t) {",
+  "        lastValue.set(s.name, t);",
+  "        if (inSeries) paintSeriesValue(s.name);",
+  "        if (inWatch) paintWatchValue(s.name);",
+  "      }",
   "    }",
   "  });",
   "  staged.clear();",
   "};",
   "const stageSamples = (arr) => {",
-  "  if (series.size === 0) return;",
+  "  if (series.size === 0 && watched.size === 0) return;",
   "  let hit = false;",
   "  for (let i = 0; i < arr.length; i += 1) {",
   "    const s = arr[i];",
-  "    if (s && typeof s.name === 'string' && series.has(s.name)) { staged.set(s.name, s); hit = true; }",
+  "    if (s && typeof s.name === 'string' && (series.has(s.name) || watched.has(s.name))) { staged.set(s.name, s); hit = true; }",
   "  }",
   "  if (!hit || sampleTimer !== 0) return;",
   "  if (typeof setTimeout !== 'function') { flushStaged(); return; }",
@@ -484,8 +788,6 @@ export const SIDEBAR_SCRIPT: string = [
   "  if (wait <= 0) { flushStaged(); return; }",
   "  sampleTimer = setTimeout(flushStaged, wait);",
   "};",
-  "// The plot lives in the editor-area graph panel (D1); this section is a",
-  "// launcher plus a status/selection list, so there is no second renderer.",
   "const PALETTE = ['#4c9aff', '#f78166', '#c586c0', '#6ac47c', '#d7ba7d', '#9cdcfe'];",
   "const seriesRow = (name) => {",
   "  const box = el('graph-series');",
@@ -506,7 +808,7 @@ export const SIDEBAR_SCRIPT: string = [
   "  while (box.firstChild) box.removeChild(box.firstChild);",
   "  if (series.size === 0) {",
   "    const li = document.createElement('li');",
-  "    li.className = 'empty';",
+  "    li.className = 'empty-box';",
   "    li.textContent = '系列がありません';",
   "    box.appendChild(li);",
   "    return;",
@@ -519,7 +821,7 @@ export const SIDEBAR_SCRIPT: string = [
   "    dot.className = 'dot';",
   "    dot.style.background = info.color;",
   "    const nm = document.createElement('span');",
-  "    nm.className = 'nm'; nm.textContent = name;",
+  "    nm.className = 'nm'; nm.textContent = name; nm.title = name;",
   "    const vv = document.createElement('span');",
   "    vv.className = 'vv'; vv.textContent = lastValue.get(name) || '—';",
   "    const stt = document.createElement('span');",
@@ -531,9 +833,6 @@ export const SIDEBAR_SCRIPT: string = [
   "    box.appendChild(li);",
   "  });",
   "};",
-  // Membership comes from the rendered rows, not from the input. 追加/削除
-  // compare against `series`, and the rows are the only thing that was ever
-  // right on the first frame — before the host's first graph-series lands.
   "const seedSeries = () => {",
   "  const box = el('graph-series');",
   "  if (!box) return;",
@@ -542,16 +841,24 @@ export const SIDEBAR_SCRIPT: string = [
   "    const name = kids[i].dataset.name;",
   "    if (name) series.set(name, { visible: kids[i].dataset.visible !== '0', color: PALETTE[i % PALETTE.length] });",
   "  }",
+  "  if (series.size > 0) renderSeries();",
   "};",
   "const graphNote = (t) => setText(el('graph-note'), t);",
   "",
   "// --------------------------------------------------------------------- log",
   "const logNode = el('log-tail');",
+  "const syncLogCopyBtn = () => {",
+  "  const b = el('log-copy');",
+  "  if (!b) return;",
+  "  const txt = logNode ? (logNode.textContent || '') : '';",
+  "  b.disabled = txt.trim() === '';",
+  "};",
   "const renderLog = () => {",
   "  if (!logNode) return;",
   "  const src = logFilter === '' ? logBuf : logBuf.filter((l) => l.indexOf(logFilter) >= 0);",
   "  setText(logNode, src.length === 0 ? '' : src.join('\\n') + '\\n');",
   "  if (logPinned) logNode.scrollTop = logNode.scrollHeight;",
+  "  syncLogCopyBtn();",
   "};",
   "const appendLog = (lines) => {",
   "  let dropped = false;",
@@ -561,11 +868,30 @@ export const SIDEBAR_SCRIPT: string = [
   "  }",
   "  if (!logNode) return;",
   "  if (logFilter !== '' || dropped) { renderLog(); return; }",
-  "  logNode.appendChild(document.createTextNode(lines.map(String).join('\\n') + '\\n'));",
+  "  if (lines.length > 0) logNode.appendChild(document.createTextNode(lines.map(String).join('\\n') + '\\n'));",
   "  if (logPinned) logNode.scrollTop = logNode.scrollHeight;",
+  "  syncLogCopyBtn();",
   "};",
   "",
   "// ------------------------------------------------------------------- gates",
+  "const syncHero = () => {",
+  "  const s = st.live;",
+  "  const on = s === 'running' || s === 'paused';",
+  "  const dot = el('hero-live-dot');",
+  "  if (dot) {",
+  "    dot.className = 'hero-dot ' + (s === 'error' ? 'bad' : s === 'idle' ? 'idle' : s === 'running' ? 'ok' : 'run');",
+  "    dot.title = s === 'running' ? '監視中' : s === 'paused' ? '一時停止' : s === 'starting' ? '接続中' : s === 'error' ? 'エラー' : '停止';",
+  "  }",
+  "  const ql = el('qa-live-toggle');",
+  "  if (ql) {",
+  "    setText(ql, on ? '監視停止' : '監視開始');",
+  "    ql.disabled = (!on && st.project === '') || pending.has('qa-live-toggle');",
+  "  }",
+  "  const qb = el('qa-build');",
+  "  if (qb) qb.disabled = st.build === 'running' || st.project === '' || pending.has('build-run');",
+  "  const qbf = el('qa-build-flash');",
+  "  if (qbf) qbf.disabled = st.build === 'running' || st.project === '' || pending.has('build-flash');",
+  "};",
   "const applyLive = () => {",
   "  clearWhy('live-why');",
   "  const s = st.live;",
@@ -575,13 +901,12 @@ export const SIDEBAR_SCRIPT: string = [
   "    pill.textContent = s === 'running' ? '監視中' : s === 'paused' ? '一時停止'",
   "      : s === 'starting' ? '接続中' : s === 'error' ? 'エラー' : '停止';",
   "    pill.className = 'pill ' + (s === 'error' ? 'bad' : s === 'idle' ? 'idle' : s === 'running' ? 'ok' : 'run');",
+  "    pill.dataset.state = s;",
   "  }",
   "  const pt = el('live-pause-toggle');",
   "  if (pt) pt.textContent = s === 'paused' ? '再開' : '一時停止';",
   "  gate('live-start', (s === 'idle' || s === 'error') && st.project !== '',",
   "    st.project === '' ? 'プロジェクト未選択' : '監視中です', 'live-why');",
-  // An empty watchlist no longer disables 監視開始: pressing it opens the
-  // variable-add flow instead, so the hint names what the press will do.
   "  if ((s === 'idle' || s === 'error') && st.project !== '' && watched.size === 0) {",
   "    const hint = reasons.get('live-why') || []; hint.push('監視する変数がありません — 監視開始で「変数追加」が開きます'); reasons.set('live-why', hint);",
   "  }",
@@ -591,6 +916,7 @@ export const SIDEBAR_SCRIPT: string = [
   "  gate('live-add-watch', true, '', 'live-why');",
   "  gate('live-export-csv', on, '監視していません', 'live-why');",
   "  flushWhy();",
+  "  syncHero();",
   "};",
   "const applyBuild = () => {",
   "  clearWhy('build-why');",
@@ -603,12 +929,11 @@ export const SIDEBAR_SCRIPT: string = [
   "  gate('build-run', !running && st.project !== '', st.project === '' ? 'プロジェクト未選択' : 'ビルド中です', 'build-why');",
   "  gate('build-flash', !running && st.project !== '', st.project === '' ? 'プロジェクト未選択' : 'ビルド中です', 'build-why');",
   "  flushWhy();",
+  "  syncHero();",
   "};",
   "const applyFlash = () => {",
   "  clearWhy('flash-why');",
   "  const failed = st.flash.startsWith('書き込み失敗') || st.flash === 'failed' || st.flash === 'error';",
-  // Positive test, not "not failed and not done": a terminal phase the host has
-  // not seen before (設定不足, 先にビルドしてください, ...) must not wedge 書込.
   "  const busy = st.flashBusy === null ? st.flash.startsWith('書き込み中') : st.flashBusy;",
   "  const retry = el('flash-retry');",
   "  if (retry) retry.hidden = !failed;",
@@ -619,8 +944,8 @@ export const SIDEBAR_SCRIPT: string = [
   "const applyGraph = () => {",
   "  clearWhy('graph-why');",
   "  const v = gi ? gi.value.trim() : '';",
-  "  gate('graph-add', v !== '', '変数名を入力してください', 'graph-why');",
-  "  gate('graph-remove', v !== '', '変数名を入力してください', 'graph-why');",
+  "  gate('graph-add', true, '', 'graph-why');",
+  "  gate('graph-remove', v !== '', '削除する変数名を入力してください', 'graph-why');",
   "  flushWhy();",
   "};",
   "",
@@ -629,10 +954,13 @@ export const SIDEBAR_SCRIPT: string = [
   "  if (!box) return;",
   "  while (box.firstChild) box.removeChild(box.firstChild);",
   "  const list = Array.isArray(s.projects) ? s.projects : [];",
+  "  let activeName = '';",
   "  for (let i = 0; i < list.length; i += 1) {",
   "    const p = list[i];",
   "    const b = document.createElement('button');",
-  "    b.className = 'row' + (p.dir === s.selectedDir ? ' on' : '');",
+  "    const sel = p.dir === s.selectedDir;",
+  "    if (sel) activeName = p.name;",
+  "    b.className = 'row' + (sel ? ' on' : '');",
   "    b.dataset.testid = 'project-select';",
   "    b.dataset.dir = p.dir;",
   "    b.title = p.dir;",
@@ -641,6 +969,12 @@ export const SIDEBAR_SCRIPT: string = [
   "  }",
   "  const empty = el('project-empty');",
   "  if (empty) empty.hidden = list.length > 0;",
+  "  const hp = el('hero-project');",
+  "  if (hp) {",
+  "    const lbl = activeName || (s.selectedDir ? String(s.selectedDir).split('/').pop() : '未選択');",
+  "    setText(hp, lbl || '未選択');",
+  "    hp.title = s.selectedDir || '';",
+  "  }",
   "};",
   "",
   "const renderDiags = (list) => {",
@@ -653,49 +987,68 @@ export const SIDEBAR_SCRIPT: string = [
   "    const a = document.createElement('a');",
   "    a.className = 'diag';",
   "    a.href = 'command:stm32ext.openBuildDiag?' + encodeURIComponent(JSON.stringify([{ file: d.file, line: d.line, col: d.col }]));",
-  "    a.textContent = d.file + ':' + d.line + ':' + d.col;",
+  "    const loc = d.file + ':' + d.line + ':' + d.col;",
+  "    a.textContent = loc;",
+  "    a.title = d.message ? (loc + ' — ' + d.message) : loc;",
   "    box.appendChild(a);",
   "  }",
   "};",
   "",
   "const applySeries = (csv) => {",
   "  const names = String(csv || '').split(',').map((t) => t.trim()).filter((t) => t !== '');",
+  "  const prev = new Map(series);",
   "  series.clear();",
-  "  for (let i = 0; i < names.length; i += 1) series.set(names[i], { visible: true, color: PALETTE[i % PALETTE.length] });",
+  "  for (let i = 0; i < names.length; i += 1) {",
+  "    const old = prev.get(names[i]);",
+  "    series.set(names[i], old ? old : { visible: true, color: PALETTE[i % PALETTE.length] });",
+  "  }",
   "  renderSeries();",
+  "  if (watched.size > 0) renderWatchTree();",
   "};",
   "",
   "const applyWatchlist = (names) => {",
   "  watched.clear();",
   "  for (let i = 0; i < names.length; i += 1) watched.add(String(names[i]));",
-  // gate('live-start') reads watched.size, and this is its only writer.
+  "  renderWatchTree();",
   "  applyLive();",
   "};",
   "",
   "const applyState = (s) => {",
   "  if (!s) return;",
+  "  clearPending(['build-run', 'build-flash', 'flash-start', 'flash-retry', 'live-start', 'live-stop', 'qa-live-toggle']);",
   "  st.elf = s.elfPath || '';",
-  "  st.project = s.selectedDir || st.project;",
+  "  st.project = s.selectedDir || '';",
   "  renderProjects(s);",
   "  st.build = s.buildStatus || 'idle';",
   "  if (st.build !== 'running') st.buildPhase = '';",
   "  const pct = Math.max(0, Math.min(100, Number(s.buildPercent) || 0));",
   "  setText(el('build-pct'), pct + '%');",
   "  const bar = el('build-bar'); if (bar) bar.value = pct;",
-  "  setText(el('build-elf'), s.elfPath ? String(s.elfPath).split('/').pop() : '');",
+  "  const elfBase = s.elfPath ? String(s.elfPath).split('/').pop() : '';",
+  "  setText(el('build-elf'), elfBase);",
   "  const elf = el('build-elf'); if (elf) elf.title = s.elfPath || '';",
+  "  const hm = el('hero-mcu');",
+  "  if (hm) { setText(hm, elfBase || 'ELF なし'); hm.title = s.elfPath || ''; }",
   "  renderDiags(Array.isArray(s.diagnostics) ? s.diagnostics : []);",
-  "  setText(el('flash-progress'), s.flashProgress || '');",
-  "  setText(el('flash-result'), s.flashResult || '');",
+  "  st.flash = s.flashProgress || '';",
+  "  st.flashBusy = null;",
+  "  setText(el('flash-progress'), st.flash);",
+  "  const fRes = s.flashResult && s.flashResult !== st.flash ? s.flashResult : '';",
+  "  setText(el('flash-result'), fRes);",
+  "  if (typeof s.liveState === 'string' && s.liveState !== '') {",
+  "    st.live = s.liveState;",
+  "  } else if (s.liveConnected === true) {",
+  "    if (st.live === 'idle' || st.live === 'starting') st.live = 'running';",
+  "  }",
   "  setText(el('live-hz'), (Number(s.liveHz) || 0) + 'Hz');",
   "  const src = el('live-source');",
   "  if (src) { src.textContent = s.liveSource ? String(s.liveSource).split('/').pop() : ''; src.title = s.liveSource || ''; }",
   "  setText(el('live-drop-rate'), s.liveDrop || '');",
-  // The graph input is an entry field and is never seeded: the host pushes
-  // state on every build settle / select / flash phase, so a write here would
-  // both delete a half-typed name and re-mirror the list into the box.
   "  if (Array.isArray(s.graphSeries)) applySeries(s.graphSeries.join(','));",
-  "  if (typeof s.logTail === 'string' && s.logTail !== '') { logBuf = s.logTail.replace(/\\n$/, '').split('\\n'); renderLog(); }",
+  "  if (logBuf.length === 0 && typeof s.logTail === 'string' && s.logTail !== '') {",
+  "    logBuf = s.logTail.replace(/\\n$/, '').split('\\n');",
+  "    renderLog();",
+  "  }",
   "  applyBuild(); applyFlash(); applyLive(); applyGraph();",
   "};",
   "",
@@ -707,53 +1060,69 @@ export const SIDEBAR_SCRIPT: string = [
   "};",
   "const onClick = (id, fn) => { const b = el(id); if (b) b.addEventListener('click', fn); };",
   "onClick('project-refresh', () => post('project-refresh'));",
-  "onClick('build-run', () => post('build-run'));",
-  "onClick('build-flash', () => post('build-flash'));",
-  "onClick('flash-start', () => post('flash'));",
-  "onClick('flash-retry', () => post('flash-retry'));",
-  "onClick('live-start', () => {",
+  "const triggerBuild = () => { if (!lockAction(['build-run', 'build-flash'])) return; post('build-run'); };",
+  "const triggerBuildFlash = () => { if (!lockAction(['build-run', 'build-flash'])) return; post('build-flash'); };",
+  "onClick('build-run', triggerBuild);",
+  "onClick('build-flash', triggerBuildFlash);",
+  "onClick('qa-build', triggerBuild);",
+  "onClick('qa-build-flash', triggerBuildFlash);",
+  "onClick('flash-start', () => { if (!lockAction(['flash-start'])) return; post('flash'); });",
+  "onClick('flash-retry', () => { if (!lockAction(['flash-retry', 'build-run', 'build-flash'])) return; post('flash-retry'); });",
+  "const triggerLiveStart = () => {",
   "  if (st.project === '') return;",
-  "  post(watched.size === 0 ? 'live-add-watch' : 'live-start');",
-  "});",  "onClick('live-stop', () => post('live-stop'));",
-  "onClick('live-reconnect', () => post('live-reconnect'));",
+  "  if (watched.size === 0) { post('live-add-watch'); return; }",
+  "  if (!lockAction(['live-start', 'qa-live-toggle'])) return;",
+  "  post('live-start');",
+  "};",
+  "onClick('live-start', triggerLiveStart);",
+  "onClick('live-stop', () => { if (!lockAction(['live-stop', 'qa-live-toggle'])) return; post('live-stop'); });",
+  "onClick('qa-live-toggle', () => {",
+  "  const on = st.live === 'running' || st.live === 'paused';",
+  "  if (on) { if (!lockAction(['live-stop', 'qa-live-toggle'])) return; post('live-stop'); }",
+  "  else { triggerLiveStart(); }",
+  "});",
+  "onClick('live-reconnect', () => { if (!lockAction(['live-reconnect'])) return; post('live-reconnect'); });",
   "onClick('live-export-csv', () => post('live-export-csv'));",
   "onClick('live-add-watch', () => post('live-add-watch'));",
   "onClick('live-pause-toggle', () => post(st.live === 'paused' ? 'live-resume' : 'live-pause'));",
   "onClick('log-clear', () => { logBuf = []; renderLog(); post('log-clear'); });",
   "onClick('log-copy', () => { const t = logNode ? (logNode.textContent || '') : ''; if (t && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(() => { const b = el('log-copy'); if (b) { b.textContent = 'コピー済 ✓'; if (typeof setTimeout === 'function') setTimeout(() => { b.textContent = 'コピー'; }, 1200); } }).catch(() => {}); } });",
-  "// Collapsible sections with state persistence via vscode.getState/setState.",
-  "const savedState = (vscode && typeof vscode.getState === 'function' ? vscode.getState() : null) || {};",
-  "const collapsedSec = Object.assign({}, savedState.collapsed || {});",
+  "// Collapsible sections with keyboard access and state persistence.",
   "qa('section[data-section]').forEach((sec) => {",
   "  const sid = sec.dataset ? sec.dataset.section : '';",
-  "  if (sid && collapsedSec[sid]) sec.dataset.collapsed = '1';",
   "  const h = sec.querySelector ? sec.querySelector('h2') : null;",
-  "  if (h) h.addEventListener('click', () => {",
+  "  if (sid && collapsedSec[sid]) {",
+  "    sec.dataset.collapsed = '1';",
+  "    if (h) h.setAttribute('aria-expanded', 'false');",
+  "  }",
+  "  const toggleSec = () => {",
   "    const next = sec.dataset.collapsed === '1' ? '0' : '1';",
   "    sec.dataset.collapsed = next;",
-  "    if (sid) { collapsedSec[sid] = next === '1'; if (vscode && typeof vscode.setState === 'function') vscode.setState({ collapsed: collapsedSec }); }",
-  "  });",
+  "    if (h) h.setAttribute('aria-expanded', next === '1' ? 'false' : 'true');",
+  "    if (sid) { collapsedSec[sid] = next === '1'; saveViewState(); }",
+  "  };",
+  "  if (h) {",
+  "    h.addEventListener('click', toggleSec);",
+  "    h.addEventListener('keydown', (ev) => {",
+  "      if (ev && (ev.key === 'Enter' || ev.key === ' ')) { if (ev.preventDefault) ev.preventDefault(); toggleSec(); }",
+  "    });",
+  "  }",
   "});",
   "const graphName = () => String((gi ? gi.value : '') || '').trim();",
-  // Series selection is the host's QuickPick (`var-pick`), the same route the
-  // graph panel and the variable tab use: the host expands a picked group
-  // through leavesUnder() and calls addSeries, so a name that resolves to
-  // nothing can never become a plotted-but-permanently-blank series. Re-adding
-  // is answered here instead of being posted, because addSeries() dedups and
-  // the press would otherwise look broken.
   "onClick('graph-add', () => {",
   "  const n = graphName();",
-  "  if (n === '') { graphNote('系列名を入力してください'); return; }",
-  "  if (series.has(n)) { graphNote(n + ' は既にグラフに追加済みです'); return; }",
+  "  if (n !== '' && series.has(n)) { graphNote(n + ' は既にグラフに追加済みです'); return; }",
   "  graphNote('');",
   "  post('var-pick', { query: n });",
   "});",
   "onClick('graph-remove', () => {",
   "  const n = graphName();",
   "  if (n === '') { graphNote('系列名を入力してください'); return; }",
-  "  if (!series.has(n)) { graphNote(n + ' はグラフにありません'); return; }",
+  "  const matched = [];",
+  "  series.forEach((_, k) => { if (npIsUnder(k, n)) matched.push(k); });",
+  "  if (matched.length === 0) { graphNote(n + ' はグラフにありません'); return; }",
   "  graphNote('');",
-  "  post('graph-remove', { name: n });",
+  "  for (let i = 0; i < matched.length; i += 1) post('graph-remove', { name: matched[i] });",
   "});",
   "",
   "const pbox = el('project-rows');",
@@ -763,9 +1132,6 @@ export const SIDEBAR_SCRIPT: string = [
   "});",
   "",
   "if (gi) {",
-  // Only the gate follows the keystrokes. The list used to be re-rendered from
-  // this box on every input event, which is what made the entry field and the
-  // series list read as one control.
   "  gi.addEventListener('input', () => { applyGraph(); });",
   "  gi.addEventListener('keydown', (ev) => { if (ev && ev.key === 'Enter') { const btn = el('graph-add'); if (btn && !btn.disabled && typeof btn.click === 'function') btn.click(); } });",
   "}",
@@ -773,19 +1139,26 @@ export const SIDEBAR_SCRIPT: string = [
   "if (lf) lf.addEventListener('input', () => {",
   "  logFilter = lf.value;",
   "  renderLog();",
-  "  if (lfTimer !== 0) clearTimeout(lfTimer);",
-  "  lfTimer = setTimeout(() => { lfTimer = 0; post('log-filter', { text: logFilter }); }, 250);",
   "});",
   "",
   "window.addEventListener('message', (ev) => {",
   "  const m = ev.data || {};",
-  "  if (m.kind === 'live-bootstrap') { st.project = m.project || st.project; applyState(m.state); setText(el('live-hz'), (Number(m.hz) || 0) + 'Hz'); return; }",
-  "  if (m.kind === 'live-types') { applyTypes(m.index); return; }",
+  "  if (m.kind === 'ui-font') {",
+  "    const raw = Number(m.fontPx);",
+  "    const px = Number.isFinite(raw) ? Math.min(16, Math.max(12, Math.round(raw))) : 15;",
+  "    if (document.documentElement && document.documentElement.style && typeof document.documentElement.style.setProperty === 'function') {",
+  "      document.documentElement.style.setProperty('--stm32ext-ui-font', px + 'px');",
+  "    }",
+  "    return;",
+  "  }",
+  "  if (m.kind === 'live-bootstrap') { applyState(m.state); if (m.project && !st.project) st.project = m.project; setText(el('live-hz'), (Number(m.hz) || 0) + 'Hz'); applyBuild(); applyLive(); return; }",
+  "  if (m.kind === 'live-types') { applyTypes(m.index, m.tree); return; }",
   "  if (m.kind === 'live-sample' && Array.isArray(m.samples)) {",
   "    stageSamples(m.samples);",
   "    return;",
   "  }",
   "  if (m.kind === 'live-status') {",
+  "    clearPending(['live-start', 'live-stop', 'live-reconnect', 'qa-live-toggle']);",
   "    st.live = String(m.state || 'idle');",
   "    setText(el('live-status-text'), m.text || '');",
   "    setText(el('live-detail'), m.detail || '');",
@@ -793,11 +1166,9 @@ export const SIDEBAR_SCRIPT: string = [
   "    return;",
   "  }",
   "  if (m.kind === 'live-drop') { setText(el('live-drop-rate'), m.summary || ''); return; }",
-  // live-unresolved / live-write-result get no arm on purpose: their surface is
-  // the editor-area variable tab (variablePanel). Falling through unhandled is
-  // the drop; do not add an element here to "handle" them.
   "  if (m.kind === 'live-watchlist') { applyWatchlist(Array.isArray(m.names) ? m.names : []); return; }",
   "  if (m.kind === 'build-progress') {",
+  "    clearPending(['build-run', 'build-flash']);",
   "    st.build = 'running';",
   "    st.buildPhase = String(m.phase || 'ビルド中');",
   "    const raw0 = m.percent === null || m.percent === undefined ? 0 : Number(m.percent);",
@@ -808,9 +1179,16 @@ export const SIDEBAR_SCRIPT: string = [
   "    return;",
   "  }",
   "  if (m.kind === 'flash-progress') {",
+  "    clearPending(['flash-start', 'flash-retry']);",
   "    st.flash = String(m.phase || '');",
   "    st.flashBusy = typeof m.busy === 'boolean' ? m.busy : null;",
   "    setText(el('flash-progress'), st.flash);",
+  "    const fbar = el('flash-bar');",
+  "    if (fbar) {",
+  "      const hasPct = typeof m.percent === 'number' && Number.isFinite(m.percent);",
+  "      fbar.hidden = !hasPct;",
+  "      if (hasPct) fbar.value = Math.max(0, Math.min(100, m.percent));",
+  "    }",
   "    applyFlash();",
   "    return;",
   "  }",
@@ -823,12 +1201,14 @@ export const SIDEBAR_SCRIPT: string = [
   "      series.set(list[i].name, { visible: list[i].visible !== false, color: list[i].color || PALETTE[i % PALETTE.length] });",
   "    }",
   "    renderSeries();",
+  "    if (watched.size > 0) renderWatchTree();",
   "    applyGraph();",
   "    return;",
   "  }",
   "});",
   "",
   "seedSeries();",
+  "syncLogCopyBtn();",
   "applyLive(); applyBuild(); applyFlash(); applyGraph();",
 ].join("\n");
 

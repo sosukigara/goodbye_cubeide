@@ -59,6 +59,47 @@ function isTagBoundary(ch: number): boolean {
   return ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 62 || ch === 47;
 }
 
+/** Strip XML <!-- ... --> comments so commented-out tags are never parsed. */
+function stripXmlComments(xml: string): string {
+  if (xml.indexOf("<!--") === -1) {
+    return xml;
+  }
+  let out = "";
+  let pos = 0;
+  while (pos < xml.length) {
+    const start = xml.indexOf("<!--", pos);
+    if (start === -1) {
+      out += xml.slice(pos);
+      break;
+    }
+    out += xml.slice(pos, start);
+    const end = xml.indexOf("-->", start + 4);
+    if (end === -1) {
+      break;
+    }
+    pos = end + 3;
+  }
+  return out;
+}
+
+/** Find the closing `>` of an XML tag while skipping quoted attribute values. */
+function findTagEnd(text: string, from: number): number {
+  let quote = 0; // 0 = none, 34 = ", 39 = '
+  for (let i = from; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) {
+        quote = 0;
+      }
+    } else if (ch === 34 || ch === 39) {
+      quote = ch;
+    } else if (ch === 62) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 const HAS_NAME_ATTR_RE = /(?:^|\s)name=(?:"|')/;
 const UNRESOLVED_VAR_RE = /\$\{[^}]*\}/;
 
@@ -80,9 +121,15 @@ function configurationBlocks(xml: string): Array<{ openTag: string; body: string
       pos = afterName;
       continue;
     }
-    const tagEnd = xml.indexOf(">", afterName);
+    const tagEnd = findTagEnd(xml, afterName);
     if (tagEnd === -1) {
       break;
+    }
+    // Self-closing <configuration .../> (e.g. inside refreshScope): do not search
+    // for </configuration>, which would swallow the next real build configuration.
+    if (xml.charCodeAt(tagEnd - 1) === 47) {
+      pos = tagEnd + 1;
+      continue;
     }
     const openTag = xml.slice(afterName, tagEnd);
     const closeStart = xml.indexOf(closeNeedle, tagEnd + 1);
@@ -128,7 +175,7 @@ function extractAllOptions(block: string): IndexedOption[] {
       pos = afterName;
       continue;
     }
-    const tagEnd = block.indexOf(">", afterName);
+    const tagEnd = findTagEnd(block, afterName);
     if (tagEnd === -1) {
       break;
     }
@@ -170,7 +217,7 @@ function listValues(optionBody: string): string[] {
       pos = afterName;
       continue;
     }
-    const tagEnd = optionBody.indexOf(">", afterName);
+    const tagEnd = findTagEnd(optionBody, afterName);
     if (tagEnd === -1) {
       break;
     }
@@ -253,7 +300,7 @@ function findFirstOpenTag(xml: string, tagName: string): string {
     }
     const afterName = start + needleLen;
     if (afterName < xml.length && isTagBoundary(xml.charCodeAt(afterName))) {
-      const tagEnd = xml.indexOf(">", afterName);
+      const tagEnd = findTagEnd(xml, afterName);
       return tagEnd === -1 ? "" : xml.slice(start, tagEnd + 1);
     }
     pos = afterName;
@@ -268,8 +315,9 @@ function findFirstOpenTag(xml: string, tagName: string): string {
 const stripOuterQuotes = (p: string): string =>
   p.length >= 2 && p.startsWith('"') && p.endsWith('"') ? p.slice(1, -1) : p;
 
-function parseSourceEntries(block: string, warnings: string[]): string[] {
+function parseSourceEntries(block: string): { entries: string[]; exclusions: string[] } {
   const entries: string[] = [];
+  const exclusions: string[] = [];
   const secStart = block.indexOf("<sourceEntries>");
   let scope = block;
   if (secStart !== -1) {
@@ -282,7 +330,6 @@ function parseSourceEntries(block: string, warnings: string[]): string[] {
   const needle = "<entry";
   const needleLen = needle.length;
   let pos = 0;
-  let total = 0;
   while (pos < scope.length) {
     const start = scope.indexOf(needle, pos);
     if (start === -1) {
@@ -293,7 +340,7 @@ function parseSourceEntries(block: string, warnings: string[]): string[] {
       pos = afterName;
       continue;
     }
-    const tagEnd = scope.indexOf(">", afterName);
+    const tagEnd = findTagEnd(scope, afterName);
     if (tagEnd === -1) {
       break;
     }
@@ -303,16 +350,23 @@ function parseSourceEntries(block: string, warnings: string[]): string[] {
     if (kind !== "sourcePath") {
       continue;
     }
-    total += 1;
-    const name = stripOuterQuotes(attr(tag, "name") ?? "");
-    if (name !== "") {
-      entries.push(name);
+    const rawName = stripOuterQuotes(attr(tag, "name") ?? "").trim();
+    // In Eclipse CDT, <entry kind="sourcePath" name=""/> means the project root (".").
+    const entryName = rawName === "" ? "." : rawName;
+    entries.push(entryName);
+
+    const exclAttr = attr(tag, "excluding");
+    if (exclAttr !== undefined && exclAttr !== "") {
+      const prefix = entryName === "." ? "" : `${entryName.replace(/\/+$/, "")}/`;
+      for (const part of exclAttr.split("|")) {
+        const cleaned = part.trim().replace(/^\/+/, "");
+        if (cleaned !== "") {
+          exclusions.push(`${prefix}${cleaned}`);
+        }
+      }
     }
   }
-  if (total > 0 && entries.length === 0) {
-    warnings.push("empty sourceEntries: .cproject lists source paths with empty names; nothing to index");
-  }
-  return entries;
+  return { entries: dedupeKeepOrder(entries), exclusions: dedupeKeepOrder(exclusions) };
 }
 
 function parseToolchainPrefix(defaultsValue: string | undefined): string {
@@ -327,6 +381,16 @@ function parseToolchainPrefix(defaultsValue: string | undefined): string {
   return "arm-none-eabi-";
 }
 
+function parseOptionalBool(raw: string | undefined): boolean | undefined {
+  if (raw === "true") {
+    return true;
+  }
+  if (raw === "false") {
+    return false;
+  }
+  return undefined;
+}
+
 function parseBuildConfiguration(
   openTag: string,
   body: string,
@@ -334,16 +398,20 @@ function parseBuildConfiguration(
   opts: ParseOptions | undefined,
 ): BuildConfiguration {
   const name = configName(openTag);
+  const cfgOpts: ParseOptions | undefined = name !== "" ? { ...opts, configName: name } : opts;
   const builderTag = findFirstOpenTag(body, "builder");
   const decodedRaw = builderTag !== "" ? (attr(builderTag, "buildPath") ?? "") : "";
-  const buildPathResolved = resolveWorkspaceLoc(stripOuterQuotes(decodedRaw), opts).resolved;
+  const buildPathResolved = resolveWorkspaceLoc(stripOuterQuotes(decodedRaw), cfgOpts).resolved;
 
   let cDebugRaw: string | undefined;
   let cppDebugRaw: string | undefined;
   let asmDebugRaw: string | undefined;
   let optRaw: string | undefined;
   let noExcRaw: string | undefined;
-  let langStdRaw: string | undefined;
+  let noRttiRaw: string | undefined;
+  let cLangStdRaw: string | undefined;
+  let cppLangStdRaw: string | undefined;
+  let genericLangStdRaw: string | undefined;
 
   for (let i = 0; i < options.length; i++) {
     const opt = options[i]!;
@@ -361,22 +429,22 @@ function parseBuildConfiguration(
       optRaw = attr(opt.openTag, "value");
     } else if (noExcRaw === undefined && sc.includes("noexceptions")) {
       noExcRaw = attr(opt.openTag, "value");
-    } else if (langStdRaw === undefined && sc.includes("languagestandard")) {
-      langStdRaw = attr(opt.openTag, "value");
+    } else if (noRttiRaw === undefined && sc.includes("nortti")) {
+      noRttiRaw = attr(opt.openTag, "value");
+    } else if (cLangStdRaw === undefined && sc.includes("tool.c.compiler.option.languagestandard")) {
+      cLangStdRaw = attr(opt.openTag, "value");
+    } else if (cppLangStdRaw === undefined && sc.includes("tool.cpp.compiler.option.languagestandard")) {
+      cppLangStdRaw = attr(opt.openTag, "value");
+    } else if (genericLangStdRaw === undefined && sc.includes("languagestandard")) {
+      genericLangStdRaw = attr(opt.openTag, "value");
     }
   }
 
   const debugRaw = cDebugRaw ?? cppDebugRaw ?? asmDebugRaw;
-  let noExceptions: boolean | undefined;
-  if (noExcRaw === "true") {
-    noExceptions = true;
-  } else if (noExcRaw === "false") {
-    noExceptions = false;
-  } else {
-    noExceptions = undefined;
-  }
-
-  const cppStd = enumSuffix(langStdRaw ?? "");
+  const cStd = enumSuffix(cLangStdRaw ?? "");
+  const cppStd = enumSuffix(cppLangStdRaw ?? genericLangStdRaw ?? "");
+  const prebuildStep = attr(openTag, "prebuildStep");
+  const postbuildStep = attr(openTag, "postbuildStep");
   return {
     name,
     artifactName: attr(openTag, "artifactName") ?? "${ProjName}",
@@ -384,25 +452,45 @@ function parseBuildConfiguration(
     buildPathResolved,
     debugLevel: enumSuffix(debugRaw),
     optimizationRaw: optRaw === undefined || optRaw === "" ? undefined : enumSuffix(optRaw),
+    ...(cStd !== "" ? { cStandard: cStd } : {}),
     cppStandard: cppStd === "" ? undefined : cppStd,
-    noExceptions,
+    noExceptions: parseOptionalBool(noExcRaw),
+    ...(noRttiRaw !== undefined ? { noRtti: parseOptionalBool(noRttiRaw) } : {}),
+    ...(prebuildStep !== undefined && prebuildStep !== "" ? { prebuildStep } : {}),
+    ...(postbuildStep !== undefined && postbuildStep !== "" ? { postbuildStep } : {}),
   };
+}
+
+function normalizeFpuSuffix(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (lower === "" || lower === "none" || lower === "null") {
+    return "";
+  }
+  return raw;
 }
 
 function buildMcuFlags(mcu: string, fpuVerbatim: string, floatAbiVerbatim: string, warnings: string[]): McuFlags {
   const { entry, known } = lookupMcu(mcu);
+  const fpuClean = normalizeFpuSuffix(fpuVerbatim);
   if (!known) {
     warnings.push(unknownMcuWarning(mcu));
-  } else if (entry.mfpu !== "" && fpuVerbatim !== "" && entry.mfpu !== fpuVerbatim) {
-    // G1: .cproject text wins over the table guess.
-    warnings.push(`FPU divergence: table suggests "${entry.mfpu}" but .cproject says "${fpuVerbatim}"; keeping .cproject`);
-  } else if (entry.mfloatAbi !== "" && floatAbiVerbatim !== "" && entry.mfloatAbi !== floatAbiVerbatim) {
-    warnings.push(
-      `FloatABI divergence: table suggests "${entry.mfloatAbi}" but .cproject says "${floatAbiVerbatim}"; keeping .cproject`,
-    );
+  } else {
+    if (entry.mfpu !== "" && fpuClean !== "" && entry.mfpu !== fpuClean) {
+      // G1: .cproject text wins over the table guess.
+      warnings.push(`FPU divergence: table suggests "${entry.mfpu}" but .cproject says "${fpuClean}"; keeping .cproject`);
+    }
+    if (entry.mfloatAbi !== "" && floatAbiVerbatim !== "" && entry.mfloatAbi !== floatAbiVerbatim) {
+      warnings.push(
+        `FloatABI divergence: table suggests "${entry.mfloatAbi}" but .cproject says "${floatAbiVerbatim}"; keeping .cproject`,
+      );
+    }
   }
   const mcpu = entry.mcpu;
-  const mfpu = fpuVerbatim;
+  // When .cproject requests hard/softfp ABI without specifying an FPU, fall back
+  // to the table's known FPU so GCC does not reject `-mfloat-abi=hard` alone.
+  const mfpu = fpuClean !== ""
+    ? fpuClean
+    : (known && (floatAbiVerbatim === "hard" || floatAbiVerbatim === "softfp") ? entry.mfpu : "");
   const mfloatAbi = floatAbiVerbatim;
   const argv: string[] = [`-mcpu=${mcpu}`, "-mthumb"];
   if (mfloatAbi !== "") {
@@ -416,20 +504,16 @@ function buildMcuFlags(mcu: string, fpuVerbatim: string, floatAbiVerbatim: strin
 
 export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConfig {
   const warnings: string[] = [];
-  const blocks = configurationBlocks(xmlText);
+  const cleanXml = stripXmlComments(xmlText);
+  const blocks = configurationBlocks(cleanXml);
   if (blocks.length === 0) {
     throw new Error("parseCproject: no <configuration> blocks found; not a CubeIDE .cproject file");
   }
 
-  const projectTag = findFirstOpenTag(xmlText, "project");
+  const projectTag = findFirstOpenTag(cleanXml, "project");
   const projectName = (projectTag !== "" ? attr(projectTag, "name") : undefined) ?? opts?.projectNameHint ?? "";
 
   const hint = projectName !== "" ? projectName : opts?.projectNameHint;
-  const withOpts: ParseOptions = {
-    ...(hint !== undefined && hint !== "" ? { projectNameHint: hint } : {}),
-    ...(opts?.workspaceRoots !== undefined ? { workspaceRoots: opts.workspaceRoots } : {}),
-    ...(opts?.defaultRoot !== undefined ? { defaultRoot: opts.defaultRoot } : {}),
-  };
 
   // Prefer Debug (case-insensitive); fall back to the first configuration.
   let primaryIdx = 0;
@@ -440,6 +524,17 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
     }
   }
   const primary = blocks[primaryIdx]!;
+  const primaryConfigName = configName(primary.openTag);
+  const withOpts: ParseOptions = {
+    ...(hint !== undefined && hint !== "" ? { projectNameHint: hint } : {}),
+    ...(opts?.workspaceRoots !== undefined ? { workspaceRoots: opts.workspaceRoots } : {}),
+    ...(opts?.defaultRoot !== undefined ? { defaultRoot: opts.defaultRoot } : {}),
+    ...(opts?.projectDir !== undefined ? { projectDir: opts.projectDir } : {}),
+    ...(opts?.configName !== undefined
+      ? { configName: opts.configName }
+      : primaryConfigName !== "" ? { configName: primaryConfigName } : {}),
+  };
+
   const primaryOptions = extractAllOptions(primary.body);
 
   let mcuRaw: string | undefined;
@@ -451,6 +546,8 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
   const rawDefines: string[] = [];
   const rawIncludes: string[] = [];
   const rawOtherLinkerFlags: string[] = [];
+  const rawLibraryPaths: string[] = [];
+  const rawLibraries: string[] = [];
 
   // Single pass over all options in the primary configuration.
   for (let i = 0; i < primaryOptions.length; i++) {
@@ -469,8 +566,13 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
       cpuClockRaw = attr(opt.openTag, "value");
     } else if (defaultsRaw === undefined && sc.includes("option.defaults")) {
       defaultsRaw = attr(opt.openTag, "value");
-    } else if (linkerScriptRawOpt === undefined && sc.includes("linker.option.script")) {
-      linkerScriptRawOpt = attr(opt.openTag, "value");
+    } else if (sc.includes("linker.option.script")) {
+      const candidate = attr(opt.openTag, "value");
+      // Prefer first non-empty script (avoids an empty c.linker.option.script
+      // shadowing cpp.linker.option.script in C++ projects).
+      if ((linkerScriptRawOpt === undefined || linkerScriptRawOpt === "") && candidate !== undefined && candidate !== "") {
+        linkerScriptRawOpt = candidate;
+      }
     } else if (sc.includes("definedsymbols")) {
       const vals = listValues(opt.body);
       for (let j = 0; j < vals.length; j++) {
@@ -485,6 +587,22 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
         const inc = stripOuterQuotes(vals[j]!);
         if (inc !== "") {
           rawIncludes.push(resolveWorkspaceLoc(inc, withOpts).resolved);
+        }
+      }
+    } else if (sc.includes("linker.option.paths") || sc.includes("linker.option.directories")) {
+      const vals = listValues(opt.body);
+      for (let j = 0; j < vals.length; j++) {
+        const libPath = stripOuterQuotes(vals[j]!);
+        if (libPath !== "") {
+          rawLibraryPaths.push(resolveWorkspaceLoc(libPath, withOpts).resolved);
+        }
+      }
+    } else if (sc.includes("linker.option.libs") || sc.includes("linker.option.libraries")) {
+      const vals = listValues(opt.body);
+      for (let j = 0; j < vals.length; j++) {
+        const lib = stripOuterQuotes(vals[j]!).trim();
+        if (lib !== "") {
+          rawLibraries.push(lib);
         }
       }
     } else if (sc.includes("linker.option.otherflags")) {
@@ -509,7 +627,7 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
   if (mcu === "") {
     warnings.push("missing target_mcu option; MCU unresolved");
   }
-  const fpu = enumSuffix(fpuRaw);
+  const fpu = normalizeFpuSuffix(enumSuffix(fpuRaw));
   const floatAbi = enumSuffix(floatAbiRaw);
   const cpuClockMHz = cpuClockRaw !== undefined && cpuClockRaw !== "" && !Number.isNaN(Number(cpuClockRaw))
     ? Number(cpuClockRaw)
@@ -522,8 +640,10 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
   const linkerScriptRaw = linkerScriptRawOpt ?? "";
   const linkerScriptResolved = resolveWorkspaceLoc(stripOuterQuotes(linkerScriptRaw), withOpts).resolved;
   const otherLinkerFlags = dedupeKeepOrder(rawOtherLinkerFlags);
+  const libraryPaths = dedupeKeepOrder(rawLibraryPaths);
+  const libraries = dedupeKeepOrder(rawLibraries);
 
-  const sourceEntries = parseSourceEntries(primary.body, warnings);
+  const { entries: sourceEntries, exclusions: sourceExclusions } = parseSourceEntries(primary.body);
   const configurations = blocks.map((b, idx) =>
     parseBuildConfiguration(
       b.openTag,
@@ -556,7 +676,10 @@ export function parseCproject(xmlText: string, opts?: ParseOptions): ProjectConf
     linkerScriptRaw,
     linkerScriptResolved,
     sourceEntries,
+    ...(sourceExclusions.length > 0 ? { sourceExclusions } : {}),
     otherLinkerFlags,
+    ...(libraryPaths.length > 0 ? { libraryPaths } : {}),
+    ...(libraries.length > 0 ? { libraries } : {}),
     configurations,
     mcuFlags,
     warnings,

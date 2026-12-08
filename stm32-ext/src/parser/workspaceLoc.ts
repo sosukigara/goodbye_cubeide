@@ -9,9 +9,9 @@ export interface ResolvedPath {
   readonly resolved: string;
 }
 
-/** Leaf name of a ${workspace_loc:/Proj/...} reference, e.g. "unit_omni3". */
+/** Leaf name of a ${workspace_loc:/Proj/...} or ${workspace_loc:Proj/...} reference, e.g. "unit_omni3". */
 export function workspaceProjectOf(raw: string): string | undefined {
-  const m = /\$\{workspace_loc:\/([^/}]+)/.exec(raw);
+  const m = /\$\{workspace_loc:(?:[/\\])?([^/\\}]+)/.exec(raw);
   return m?.[1];
 }
 
@@ -19,6 +19,8 @@ export function resolveWorkspaceLoc(raw: string, opts?: ParseOptions): ResolvedP
   const roots = opts?.workspaceRoots ?? {};
   const defaultRoot = opts?.defaultRoot ?? "";
   const projHint = opts?.projectNameHint ?? "";
+  const projDir = opts?.projectDir ?? (projHint !== "" ? roots[projHint] : undefined) ?? "";
+  const configName = opts?.configName ?? "";
 
   let resolved = raw;
 
@@ -27,26 +29,39 @@ export function resolveWorkspaceLoc(raw: string, opts?: ParseOptions): ResolvedP
     resolved = resolved.split("${ProjName}").join(projHint);
   }
 
-  // ${workspace_loc:/Proj/rest...} -> roots[Proj]/rest...
-  resolved = resolved.replace(/\$\{workspace_loc:\/([^/}]+)(\/[^}]*)?\}/g, (_whole, proj: string, rest: string | undefined) => {
-    const root = roots[proj];
-    const suffix = rest ?? "";
-    if (root !== undefined && root !== "") {
-      return root.replace(/\/+$/, "") + suffix;
-    }
-    if (defaultRoot !== "") {
-      return defaultRoot.replace(/\/+$/, "") + `/${proj}` + suffix;
-    }
-    // Best-effort: strip the variable, keep a root-anchored path verbatim.
-    return `/${proj}${suffix}`;
-  });
+  // ${ProjDirPath} -> project directory (verbatim if unknown).
+  if (projDir !== "") {
+    resolved = resolved.split("${ProjDirPath}").join(projDir.replace(/[/\\]+$/, ""));
+  }
+
+  // ${ConfigName} -> active configuration name (verbatim if unknown).
+  if (configName !== "") {
+    resolved = resolved.split("${ConfigName}").join(configName);
+  }
+
+  // ${workspace_loc:/Proj/rest...} or ${workspace_loc:Proj/rest...} (with / or \) -> roots[Proj]/rest...
+  resolved = resolved.replace(
+    /\$\{workspace_loc:(?:[/\\])?([^/\\}]+)([/\\][^}]*)?\}/g,
+    (_whole, proj: string, rest: string | undefined) => {
+      const root = roots[proj];
+      const suffix = rest !== undefined ? rest.replace(/\\/g, "/") : "";
+      if (root !== undefined && root !== "") {
+        return root.replace(/[/\\]+$/, "") + suffix;
+      }
+      if (defaultRoot !== "") {
+        return defaultRoot.replace(/[/\\]+$/, "") + `/${proj}` + suffix;
+      }
+      // Best-effort: strip the variable, keep a root-anchored path verbatim.
+      return `/${proj}${suffix}`;
+    },
+  );
 
   // Bare ${workspace_loc} (no project segment).
   if (resolved.includes("${workspace_loc}")) {
     const base = defaultRoot !== "" ? defaultRoot : projHint !== "" && roots[projHint] !== undefined
       ? (roots[projHint] as string)
       : "";
-    resolved = resolved.split("${workspace_loc}").join(base);
+    resolved = resolved.split("${workspace_loc}").join(base.replace(/[/\\]+$/, ""));
   }
 
   return { raw, resolved };

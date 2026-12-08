@@ -288,6 +288,25 @@ export function defaultSpawnWorker(
     if (timer !== undefined && typeof timer.unref === "function") {
       timer.unref();
     }
+    const forwardSignal = (sig: NodeJS.Signals): void => {
+      try {
+        child.kill(sig);
+      } catch {
+        // process already exited or cannot be signaled
+      }
+    };
+    const onSigInt = (): void => {
+      forwardSignal("SIGINT");
+    };
+    const onSigTerm = (): void => {
+      forwardSignal("SIGTERM");
+    };
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+    const cleanupSignals = (): void => {
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+    };
     child.stdout.on("data", (d: Buffer) => {
       stdout += d.toString();
     });
@@ -299,10 +318,12 @@ export function defaultSpawnWorker(
     });
     child.on("error", (err: Error) => {
       clearTimeout(timer);
+      cleanupSignals();
       reject(err);
     });
     child.on("close", (code: number | null) => {
       clearTimeout(timer);
+      cleanupSignals();
       resolve({
         exitCode: code ?? 1,
         stdout,

@@ -266,3 +266,65 @@ def test_resolve_uses_60s_timeout_not_dap_default():
     assert "RESOLVE_TIMEOUT = 60" in src
     assert "timeout=RESOLVE_TIMEOUT" in src
     assert "timeout=300" not in src
+
+
+def test_set_rejects_mismatched_address_or_size_against_elf():
+    # sys.u32 in fixture is 0x20000000, size 4
+    code, out, _ = run_op(_set_req("sys.u32", "0x20000099", 4, "1"))
+    assert code == 2
+    assert out["stage"] == "resolve"
+    assert "does not match ELF symbol" in out["error"]
+    code2, out2, _ = run_op(_set_req("sys.u32", "0x20000000", 2, "1"))
+    assert code2 == 2
+    assert out2["stage"] == "resolve"
+
+
+def test_set_accepts_json_float_and_rejects_non_finite(tmp_path):
+    import probe_op
+    res_file = tmp_path / "float_res.json"
+    res_file.write_text(json.dumps({
+        "symbols": [{"name": "pid.kp", "address": "0x20000008", "size": 4,
+                     "type": "float", "kind": "float", "signed": True}],
+    }), encoding="utf-8")
+    req = {"op": "set", "elf": "x", "target": "stm32g474retx", "mock": True,
+           "resolution": str(res_file), "name": "pid.kp",
+           "address": "0x20000008", "size": 4, "base": "0x20000008",
+           "symbolSize": 4, "value": 3.5}
+    code, out, _ = run_op(req)
+    assert code == 0
+    assert out["ok"] is True
+    assert out["readback"] == "0x40600000"
+    bad_out, bad_code = probe_op.do_set(dict(req, value=float("nan")))
+    assert bad_code == 2
+    assert bad_out["stage"] == "preflight"
+
+
+def test_resolve_symbol_preserves_bitfield_and_enum_metadata():
+    import probe_op
+    res = {"symbols": [
+        {"name": "ctrl.flag", "address": "0x20000000", "size": 4,
+         "type": "uint32_t", "kind": "bitfield", "signed": False,
+         "bit_size": 3, "bit_offset": 5},
+        {"name": "drive.mode", "address": "0x20000004", "size": 1,
+         "type": "DriveMode", "kind": "enum", "signed": False,
+         "enumerators": [{"name": "IDLE", "value": 0}]},
+    ]}
+    sym1, err1 = probe_op.resolve_symbol(res, "ctrl.flag")
+    assert err1 == ""
+    assert sym1["bit_size"] == 3 and sym1["bit_offset"] == 5
+    sym2, err2 = probe_op.resolve_symbol(res, "drive.mode")
+    assert err2 == ""
+    assert sym2["enumerators"] == [{"name": "IDLE", "value": 0}]
+
+
+def test_load_res_falls_back_to_catalog_when_debug_missing(monkeypatch):
+    import probe_op
+
+    def fake_resolve(elf, mode):
+        if mode == "--all-members":
+            raise probe_op.ResolutionError("elf_resolve failed: symbol `debug` not found")
+        return {"symbols": [{"name": "standalone.x", "address": "0x20000000", "size": 4}]}
+
+    monkeypatch.setattr(probe_op, "_elf_resolve", fake_resolve)
+    res = probe_op.load_res("/tmp/no_debug.elf", None)
+    assert res["symbols"][0]["name"] == "standalone.x"

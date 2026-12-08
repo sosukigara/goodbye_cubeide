@@ -43,7 +43,7 @@ export const MOTOR_DRIVE_WARNING =
   "Writing while the robot is energized can cause sudden motion. " +
   "Secure the wheels / E-STOP before confirming.";
 
-const MOTOR_PATH = /(^|\.)(drive|motor|dji_current|target_current|stop_snap|stop_frame)(\.|$)|current/i;
+const MOTOR_PATH = /(^|\.)(drive|motor|dji_current|target_current|stop_snap|stop_frame)(\.|\[|$)|current/i;
 
 export function isMotorDrivePath(name: string): boolean {
   return MOTOR_PATH.test(name);
@@ -57,6 +57,10 @@ function parseHex(s: string): number | undefined {
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+function sanitizeAuditField(s: string): string {
+  return s.replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
 export function auditLine(entry: {
   readonly stamp: string;
   readonly name: string;
@@ -64,9 +68,11 @@ export function auditLine(entry: {
   readonly value: string;
   readonly decision: string;
 }): string {
-  return `[live-write] ${entry.stamp} ${entry.decision} ` +
-    `${entry.name}@${entry.address} value=${entry.value}`;
+  return `[live-write] ${sanitizeAuditField(entry.stamp)} ${sanitizeAuditField(entry.decision)} ` +
+    `${sanitizeAuditField(entry.name)}@${sanitizeAuditField(entry.address)} value=${sanitizeAuditField(entry.value)}`;
 }
+
+const ADDR_SPACE_END = 0x1_0000_0000;
 
 /**
  * Decide one write.
@@ -75,13 +81,6 @@ export function auditLine(entry: {
  * write must fit inside it. Taking it as an argument rather than recomputing
  * it here is what keeps this a check: the host declares what it believes the
  * symbol is, and this refuses a request that does not fit its own claim.
- *
- * There is no DebugGlobal fence any more, so the question this used to ask
- * ("is this address inside the one allowed window?") is replaced by "is this
- * address parseable, does the write fit the declared symbol, and did the user
- * confirm?". The remaining guards are the ones that do not depend on a fixed
- * window: resolution, explicit confirmation, the motor-drive warning, and the
- * audit line.
  */
 export function decideWrite(
   req: WriteRequest,
@@ -91,6 +90,22 @@ export function decideWrite(
   const addr = parseHex(req.target.address);
   if (addr === undefined) {
     const reason = `refused: unresolvable address for ${req.target.name} (not in ELF resolution)`;
+    return {
+      ok: false,
+      reason,
+      audit: auditLine({ stamp, name: req.target.name, address: req.target.address, value: req.value, decision: `REFUSED(${reason})` }),
+    };
+  }
+  if (!Number.isInteger(req.target.size) || req.target.size <= 0) {
+    const reason = `refused: invalid write size ${req.target.size} for ${req.target.name}`;
+    return {
+      ok: false,
+      reason,
+      audit: auditLine({ stamp, name: req.target.name, address: req.target.address, value: req.value, decision: `REFUSED(${reason})` }),
+    };
+  }
+  if (addr < 0 || addr + req.target.size > ADDR_SPACE_END) {
+    const reason = `refused: ${req.target.address}+${req.target.size} is outside the 32-bit address space`;
     return {
       ok: false,
       reason,

@@ -831,20 +831,23 @@ describe("sidebar: states and affordances", () => {
     }
   });
 
-  it("the log offers clear, a filter that is reported, and an Output link", () => {
+  it("the log offers clear, local filtering without dead host messages, and an Output link", () => {
     const b = boot();
     expect(b.$('[data-testid="log-open"]')?.getAttribute("href")).toBe("command:stm32ext.showLog");
+    expect(b.$('[data-testid="log-copy"]')?.disabled).toBe(true);
     b.send({ kind: "log-append", lines: ["[live] started", "[diag] probing"] });
+    expect(b.$('[data-testid="log-copy"]')?.disabled).toBe(false);
     const filter = b.$('[data-testid="log-filter"]');
     filter!.value = "diag";
     filter?.dispatchEvent({ type: "input", target: filter });
     expect(b.$('[data-testid="log-tail"]')?.textContent).toBe("[diag] probing\n");
     b.tick();
-    expect(b.posted.at(-1)).toEqual({ kind: "log-filter", text: "diag" });
+    expect(b.posted.some((m) => m.kind === "log-filter")).toBe(false);
     const clr = b.$('[data-testid="log-clear"]');
     clr?.dispatchEvent({ type: "click", target: clr });
     expect(b.posted.at(-1)).toEqual({ kind: "log-clear" });
     expect(b.$('[data-testid="log-tail"]')?.textContent).toBe("");
+    expect(b.$('[data-testid="log-copy"]')?.disabled).toBe(true);
   });
 });
 
@@ -905,26 +908,22 @@ describe("sidebar: graph section is a launcher plus a series list, not a second 
     expect(b.$('[data-testid="graph-series"] li')?.dataset.name).toBe("sys.loop_hz");
   });
 
-  it("add/remove gate on an empty name and ask the host picker for the typed name", () => {
+  it("keeps graph-add enabled for empty picker browsing, gates remove on text, and asks the host picker", () => {
     const b = boot();
     const add = b.$('[data-testid="graph-add"]');
-    expect(add?.disabled).toBe(true);
+    const rm = b.$('[data-testid="graph-remove"]');
+    expect(add?.disabled).toBe(false);
+    expect(rm?.disabled).toBe(true);
     expect(b.$('[data-testid="graph-why"]')?.textContent).toContain("変数名を入力");
+    add?.dispatchEvent({ type: "click", target: add });
+    expect(b.posted.at(-1)).toEqual({ kind: "var-pick", query: "" });
     const input = b.$('[data-testid="graph-input"]');
     input!.value = "sys.loop_hz";
     input?.dispatchEvent({ type: "input", target: input });
     expect(add?.disabled).toBe(false);
+    expect(rm?.disabled).toBe(false);
     add?.dispatchEvent({ type: "click", target: add });
-    // Series selection is the host's QuickPick, one route for every surface
-    // (the graph panel already did this): the sidebar asks, the host expands a
-    // picked group through leavesUnder() and calls addSeries. Posting
-    // `graph-add` from here was a second, silently different way to do the
-    // same job — and it accepted a name that matches nothing.
     expect(b.posted.at(-1)).toEqual({ kind: "var-pick", query: "sys.loop_hz" });
-    // 削除 still names the series exactly, but only once it is plotted: the
-    // host's removeSeries is an exact-index splice, so removing a name the
-    // graph never had was a press that reported nothing.
-    const rm = b.$('[data-testid="graph-remove"]');
     rm?.dispatchEvent({ type: "click", target: rm });
     expect(b.posted.at(-1)).toEqual({ kind: "var-pick", query: "sys.loop_hz" });
     b.send({ kind: "graph-series", series: [{ name: "sys.loop_hz", color: "#4c9aff", visible: true }] });
@@ -1093,5 +1092,141 @@ describe("parseSidebarMessage: the messages the sidebar still sends", () => {
     expect(parseSidebarMessage({ kind: "live-write", name: "a", value: "1" })).toBeNull();
     expect(parseSidebarMessage({ kind: "live-add", names: ["periph.a"] })).toBeNull();
     expect(parseSidebarMessage({ kind: "live-remove-names", names: ["periph"] })).toBeNull();
+  });
+});
+
+describe("sidebar: inline struct live watch tree & audit fixes", () => {
+  it("renders a collapsible struct watch tree, updates values in place, and plots structs/leaves", () => {
+    const b = withTree(boot());
+    b.send({
+      kind: "live-watchlist",
+      names: ["drive.emergency.req", "drive.emergency.flag", "drive.kp", "sys.bias"],
+    });
+    expect(b.$('[data-testid="live-watch-count"]')?.textContent).toBe("4");
+    // Top-level struct groups render collapsed by default
+    const groups = b.$$('[data-testid="live-watch-tree"] li[data-group="1"]');
+    expect(groups.map((g) => g.dataset.path)).toEqual(["drive", "sys"]);
+    expect(groups[0]?.getAttribute("aria-expanded")).toBe("false");
+
+    // Incoming samples update collapsed struct summary and expanded leaf values in place
+    b.send({ kind: "live-sample", samples: [sample("drive.emergency.req", "0x01"), sample("sys.bias", "0x3f800000")] });
+    expect(groups[1]?.textContent).toContain("bias:1.00000");
+
+    // Expand `drive` via click, then `drive.emergency` via Enter key
+    groups[0]?.dispatchEvent({ type: "click", target: groups[0] });
+    const emerg = b.$('[data-testid="live-watch-tree"] li[data-path="drive.emergency"]');
+    expect(emerg).not.toBeNull();
+    emerg?.dispatchEvent({ type: "keydown", key: "Enter", target: emerg });
+    const reqVal = b.$('[data-testid="live-watch-tree"] li[data-path="drive.emergency.req"] .wt-val');
+    expect(reqVal?.textContent).toBe("true");
+
+    // Subsequent sample updates leaf textContent in place (no full rebuild)
+    const beforeW = reqVal?.__w ?? 0;
+    b.send({ kind: "live-sample", samples: [sample("drive.emergency.req", "0x00")] });
+    expect(reqVal?.textContent).toBe("false");
+    expect((reqVal?.__w ?? 0) - beforeW).toBe(1);
+
+    // One-click plot on a struct posts var-pick; once plotted, clicking removes all leaves under it
+    const plotDrive = b.$('[data-testid="watch-plot"][data-path="drive"]');
+    b.posted.length = 0;
+    plotDrive?.dispatchEvent({ type: "click", target: plotDrive });
+    expect(b.posted).toEqual([{ kind: "var-pick", query: "drive" }]);
+
+    b.send({
+      kind: "graph-series",
+      series: [
+        { name: "drive.emergency.req", color: "#4c9aff", visible: true },
+        { name: "drive.kp", color: "#f78166", visible: true },
+      ],
+    });
+    b.posted.length = 0;
+    const unplotDrive = b.$('[data-testid="watch-plot"][data-path="drive"]');
+    unplotDrive?.dispatchEvent({ type: "click", target: unplotDrive });
+    expect(b.posted).toEqual([
+      { kind: "graph-remove", name: "drive.emergency.req" },
+      { kind: "graph-remove", name: "drive.kp" },
+    ]);
+  });
+
+  it("removes all plotted leaves under a struct prefix from graph-remove", () => {
+    const b = withTree(boot());
+    b.send({
+      kind: "graph-series",
+      series: [
+        { name: "drive.controller.up", color: "#4c9aff", visible: true },
+        { name: "drive.controller.down", color: "#f78166", visible: true },
+        { name: "sys.bias", color: "#c586c0", visible: true },
+      ],
+    });
+    const input = b.$('[data-testid="graph-input"]');
+    input!.value = "drive.controller";
+    input?.dispatchEvent({ type: "input", target: input });
+    b.posted.length = 0;
+    const rm = b.$('[data-testid="graph-remove"]');
+    rm?.dispatchEvent({ type: "click", target: rm });
+    expect(b.posted).toEqual([
+      { kind: "graph-remove", name: "drive.controller.up" },
+      { kind: "graph-remove", name: "drive.controller.down" },
+    ]);
+  });
+
+  it("syncs liveConnected, clears stale project on refresh, and tracks flash percent/failure state", () => {
+    // Booting while live is already connected preserves running state
+    const b = boot({
+      ...SIDEBAR_PANEL_DEFAULT_STATE,
+      selectedDir: "/fw/a",
+      liveConnected: true,
+    });
+    expect(b.$('[data-testid="live-state"]')?.textContent).toBe("監視中");
+    expect(b.$('[data-testid="live-stop"]')?.disabled).toBe(false);
+
+    // Clearing selectedDir via bootstrap clears st.project and disables build
+    b.send({
+      kind: "live-bootstrap",
+      project: "",
+      hz: 100,
+      state: { ...SIDEBAR_PANEL_DEFAULT_STATE, selectedDir: undefined, flashProgress: "書き込み失敗: timeout", flashResult: "書き込み失敗: timeout" },
+    });
+    expect(b.$('[data-testid="build-run"]')?.disabled).toBe(true);
+    expect(b.$('[data-testid="hero-project"]')?.textContent).toBe("未選択");
+    // Flash failure state synced from applyState, without duplicating flashResult
+    expect(b.$('[data-testid="flash-retry"]')?.hidden).toBe(false);
+    expect(b.$('[data-testid="flash-result"]')?.textContent).toBe("");
+
+    // flash-progress percent shows flash-bar
+    b.send({ kind: "flash-progress", phase: "書き込み中…", percent: 55, busy: true });
+    expect(b.$('[data-testid="flash-bar"]')?.hidden).toBe(false);
+    expect(b.$('[data-testid="flash-bar"]')?.value).toBe("55");
+  });
+
+  it("guards against rapid double-click races on build and preserves log buffer across pushState", () => {
+    const b = boot();
+    b.send({ kind: "live-bootstrap", project: "/fw/a", hz: 100, state: { ...SIDEBAR_PANEL_DEFAULT_STATE, selectedDir: "/fw/a" } });
+    b.posted.length = 0;
+    const btn = b.$('[data-testid="build-run"]');
+    btn?.dispatchEvent({ type: "click", target: btn });
+    btn?.dispatchEvent({ type: "click", target: btn });
+    expect(b.posted).toEqual([{ kind: "build-run" }]);
+
+    // Existing log buffer is not overwritten by subsequent pushState
+    b.send({ kind: "log-append", lines: ["line-1", "line-2"] });
+    b.send({ kind: "live-bootstrap", project: "/fw/a", hz: 100, state: { ...SIDEBAR_PANEL_DEFAULT_STATE, selectedDir: "/fw/a", logTail: "stale-tail\n" } });
+    expect(b.$('[data-testid="log-tail"]')?.textContent).toBe("line-1\nline-2\n");
+  });
+
+  it("supports keyboard-accessible section collapse and hero quick action bar", () => {
+    const b = boot();
+    b.send({ kind: "live-bootstrap", project: "/fw/a", hz: 100, state: { ...SIDEBAR_PANEL_DEFAULT_STATE, selectedDir: "/fw/a" } });
+    const sec = b.$('section[data-section="log"]');
+    const h2 = sec?.querySelector("h2");
+    expect(h2?.getAttribute("aria-expanded")).toBe("true");
+    h2?.dispatchEvent({ type: "keydown", key: "Enter", target: h2 });
+    expect(sec?.dataset.collapsed).toBe("1");
+    expect(h2?.getAttribute("aria-expanded")).toBe("false");
+
+    b.posted.length = 0;
+    const qaBuild = b.$('[data-testid="qa-build"]');
+    qaBuild?.dispatchEvent({ type: "click", target: qaBuild });
+    expect(b.posted).toEqual([{ kind: "build-run" }]);
   });
 });

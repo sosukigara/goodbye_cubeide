@@ -23,7 +23,7 @@
 // three stay manual and are reported as such. This module installs what a
 // wheel can honestly provide — ninja, pyocd, pyelftools — and is explicit
 // about the rest rather than pretending the toolchain is complete.
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import type { SpawnResult } from "../flash/spawn";
 
@@ -45,10 +45,15 @@ export interface AutoPackage {
  * executable, so it is detected by import rather than by PATH.
  */
 export const AUTO_PACKAGES: readonly AutoPackage[] = [
-  { tool: "ninja", pkg: "ninja" },
-  { tool: "pyocd", pkg: "pyocd" },
-  { tool: "pyelftools", pkg: "pyelftools" },
+  { tool: "ninja", pkg: "ninja>=1.11,<2.0" },
+  { tool: "pyocd", pkg: "pyocd>=0.36,<1.0" },
+  { tool: "pyelftools", pkg: "pyelftools>=0.31,<1.0" },
 ];
+
+/** Default bare system Python name for a target platform. */
+export function systemPythonFor(platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? "python" : "python3";
+}
 
 /**
  * Join with the target platform's separator rules, not the host's.
@@ -71,13 +76,13 @@ export function venvMarker(
   return joinFor(platform)(venvDir, "pyvenv.cfg");
 }
 
-/** True when the venv has actually been created. */
+/** True when the venv has actually been created (both marker and interpreter exist). */
 export function venvReady(
   venvDir: string,
   exists: (p: string) => boolean = existsSync,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  return exists(venvMarker(venvDir, platform));
+  return exists(venvMarker(venvDir, platform)) && exists(venvPython(venvDir, platform));
 }
 
 /** Directory holding the venv's executables. Windows uses Scripts/, not bin/. */
@@ -128,11 +133,12 @@ export function sidecarPython(
   platform: NodeJS.Platform = process.platform,
   exists: (p: string) => boolean = existsSync,
 ): string {
+  const fallback = systemPythonFor(platform);
   if (venvDir === undefined) {
-    return "python3";
+    return fallback;
   }
   const py = venvPython(venvDir, platform);
-  return exists(py) ? py : "python3";
+  return exists(py) ? py : fallback;
 }
 
 /** Package names needed to cover the tools that are missing. */
@@ -178,6 +184,19 @@ function lastLine(text: string): string {
   return lines[lines.length - 1]?.trim() ?? "";
 }
 
+/** Prefer explicit pip `ERROR:` lines over trailing `[notice]` banners. */
+function pipErrorLine(stderr: string, stdout: string): string {
+  const combined = `${stderr}\n${stdout}`;
+  const errorLines = combined
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /^error:/i.test(l));
+  if (errorLines.length > 0) {
+    return errorLines[errorLines.length - 1] as string;
+  }
+  return lastLine(stderr) || lastLine(stdout);
+}
+
 /** Outcome of running a command, kept narrow so the caller can log it verbatim. */
 export interface InstallResult {
   readonly ok: boolean;
@@ -205,6 +224,7 @@ export async function ensureVenv(
   platform: NodeJS.Platform = process.platform,
   timeoutMs = 300_000,
   exists: (p: string) => boolean = existsSync,
+  cleanup?: ((dir: string) => void) | undefined,
 ): Promise<{ python: string | undefined; result: InstallResult }> {
   if (venvReady(venvDir, exists, platform)) {
     return {
@@ -212,15 +232,26 @@ export async function ensureVenv(
       result: { ok: true, detail: `venv already present at ${venvDir}`, stdout: "", stderr: "" },
     };
   }
+  const removePartial = cleanup ?? (exists === existsSync
+    ? (dir: string) => { rmSync(dir, { recursive: true, force: true }); }
+    : undefined);
   const res = await run(systemPython, ["-m", "venv", venvDir], timeoutMs);
-  const ok = res.exitCode === 0 && venvReady(venvDir, exists, platform);
+  const ok = res.exitCode === 0 && res.timedOut !== true && venvReady(venvDir, exists, platform);
+  if (!ok && removePartial !== undefined) {
+    try {
+      removePartial(venvDir);
+    } catch {
+      // best-effort cleanup of a partial venv directory
+    }
+  }
+  const failDetail = res.timedOut === true
+    ? `${systemPython} -m venv timed out after ${timeoutMs}ms`
+    : `${systemPython} -m venv failed (exit=${res.exitCode}): ${lastLine(res.stderr) || lastLine(res.stdout)}`;
   return {
     python: ok ? venvPython(venvDir, platform) : undefined,
     result: {
       ok,
-      detail: ok
-        ? `created venv at ${venvDir}`
-        : `${systemPython} -m venv failed (exit=${res.exitCode}): ${lastLine(res.stderr) || lastLine(res.stdout)}`,
+      detail: ok ? `created venv at ${venvDir}` : failDetail,
       stdout: res.stdout,
       stderr: res.stderr,
     },
@@ -237,20 +268,20 @@ export async function installPackages(
   if (packages.length === 0) {
     return { ok: true, detail: "nothing to install", stdout: "", stderr: "" };
   }
-  // --disable-pip-version-check keeps the run quiet and short: the user did not
-  // ask for a self-check, and the network round trip shows up as a stall on an
-  // offline machine.
+  // --disable-pip-version-check keeps the run quiet and short; --no-input
+  // prevents pip from hanging on interactive proxy/auth prompts.
   const res = await run(
     venvPythonPath,
-    ["-m", "pip", "install", "--disable-pip-version-check", ...packages],
+    ["-m", "pip", "install", "--no-input", "--disable-pip-version-check", ...packages],
     timeoutMs,
   );
+  const ok = res.exitCode === 0 && res.timedOut !== true;
+  const failDetail = res.timedOut === true
+    ? `pip install timed out after ${timeoutMs}ms (check network/proxy)`
+    : `pip install failed (exit=${res.exitCode}): ${pipErrorLine(res.stderr, res.stdout)}`;
   return {
-    ok: res.exitCode === 0,
-    detail:
-      res.exitCode === 0
-        ? `installed ${packages.join(", ")}`
-        : `pip install failed (exit=${res.exitCode}): ${lastLine(res.stderr) || lastLine(res.stdout)}`,
+    ok,
+    detail: ok ? `installed ${packages.join(", ")}` : failDetail,
     stdout: res.stdout,
     stderr: res.stderr,
   };

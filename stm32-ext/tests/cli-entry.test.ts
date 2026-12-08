@@ -7,7 +7,8 @@
 // The E2E test is what proves IS-1/IS-2/IS-3 — it execs the real
 // out/cli/stm32.js with a real python worker, no stubs.
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -67,7 +68,7 @@ function oneJson(cap: Capture): Record<string, unknown> {
   return JSON.parse(cap.stdout[0] as string) as Record<string, unknown>;
 }
 
-describe("stm32 --help", () => {
+describe("stm32 --help & --version", () => {
   it("exits 0 and lists every command", async () => {
     const { deps, cap } = harness([]);
     const code = await main(["--help"], deps);
@@ -75,6 +76,15 @@ describe("stm32 --help", () => {
     const text = cap.stdout.join("");
     for (const cmd of ["get", "set", "ls", "info", "setup"]) {
       expect(text).toContain(cmd);
+    }
+  });
+
+  it("--version and -V print version and exit 0", async () => {
+    for (const flag of ["--version", "-V"]) {
+      const { deps, cap } = harness([]);
+      const code = await main([flag], deps);
+      expect(code).toBe(0);
+      expect(cap.stdout.join("").trim()).toMatch(/^stm32 \d+\.\d+\.\d+/);
     }
   });
 });
@@ -86,6 +96,30 @@ describe("stm32 usage errors", () => {
     const payload = oneJson(cap);
     expect(payload["ok"]).toBe(false);
     expect(payload["stage"]).toBeTruthy();
+  });
+
+  it("unknown --flags and missing flag values exit 2 instead of swallowing into positionals", async () => {
+    for (const bad of [
+      ["get", "sys.u32", "--targe", "stm32g474retx"],
+      ["get", "sys.u32", "--bogus=1"],
+      ["get", "sys.u32", "--elf"],
+      ["get", "sys.u32", "--elf", "--target", "stm32g474retx"],
+    ]) {
+      const { deps, cap } = harness([]);
+      expect(await main(bad, deps), bad.join(" ")).toBe(2);
+      const payload = oneJson(cap);
+      expect(payload["ok"]).toBe(false);
+      expect(payload["stage"]).toBe("preflight");
+      expect(cap.requests).toHaveLength(0);
+    }
+  });
+
+  it("accepts negative numeric values as positional args for set", async () => {
+    const setReply = { ok: true, op: "set", name: "sys.u32", readback: "0xfffffffb", note: "ok" };
+    const { deps, cap } = harness([RESOLVE_OK, ok(setReply)]);
+    const code = await main(["set", "sys.u32", "-5", "--mock", "--resolution", FIXTURE, "--yes"], deps);
+    expect(code).toBe(0);
+    expect(cap.requests[1]).toMatchObject({ op: "set", value: "-5" });
   });
 
   it("missing STM32_ELF names the variable and exits 2", async () => {
@@ -227,11 +261,13 @@ describe("stm32 setup", () => {
     expect(cap.requests).toHaveLength(0);
   });
 
-  it("exits 2 (documented refusal) on failure, not 1", async () => {
+  it("exits 2 (documented refusal) on failure with normalized stage/error fields", async () => {
     const { deps, cap } = harness([], { setup: async () => result(false) });
     expect(await main(["setup"], deps)).toBe(2);
     const payload = oneJson(cap);
     expect(payload["ok"]).toBe(false);
+    expect(payload["stage"]).toBe("op");
+    expect(payload["error"]).toBe("pip install failed");
     expect(payload["detail"]).toBe("pip install failed");
     expect(cap.requests).toHaveLength(0);
   });
@@ -283,5 +319,18 @@ describe("stm32 --mock E2E (real worker, real fixture)", () => {
     }
     expect(code).toBe(2);
     expect((JSON.parse(stdout.trim()) as Record<string, unknown>)["ok"]).toBe(false);
+  });
+
+  it("executes when invoked via an npm-style bin symlink named `stm32`", () => {
+    expect(existsSync(CLI_JS), `compile first: ${CLI_JS} missing`).toBe(true);
+    const dir = mkdtempSync(join(tmpdir(), "stm32-bin-link-"));
+    const link = join(dir, "stm32");
+    try {
+      symlinkSync(CLI_JS, link);
+      const out = execFileSync("node", [link, "--version"], { encoding: "utf8" });
+      expect(out.trim()).toMatch(/^stm32 \d+\.\d+\.\d+/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

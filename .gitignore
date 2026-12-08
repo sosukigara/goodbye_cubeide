@@ -1,9 +1,7 @@
 # Build output — regenerate with `npm run compile`
 out/
 build-ext/
-# A generated ninja file is never source: it belongs in build-ext/ (build/cli.ts
-# and the extension both write it there). One committed by accident shipped an
-# empty build.ninja inside the VSIX.
+# Generated ninja file belongs in build-ext/ and is never source
 build.ninja
 *.o
 *.elf
@@ -12,13 +10,17 @@ build.ninja
 # Dependencies
 node_modules/
 
-# Python bytecode. These were tracked, so every pytest run rewrote them and
-# `git status` could never be clean — which defeats the one check that proves
-# a fresh clone reproduces.
+# Python bytecode & test caches
 __pycache__/
 *.pyc
+.pytest_cache/
 
-# Session/agent scratch: logs, snapshots, transcripts
+# Test & coverage output
+coverage/
+.vscode-test/
+
+# Local AI / session scratch artifacts
+.codegraph
 .omo/
 .agents/
 *.tgz

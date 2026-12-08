@@ -31,8 +31,10 @@ interface StubEl {
   parentNode: StubEl | null;
   handlers: Record<string, ((ev: unknown) => void)[]>;
   className: string;
+  classList: { toggle(c: string, force?: boolean): void };
   title: string;
   value: string;
+  checked: boolean;
   textContent: string;
   // Same contract as graph-panel.test.ts: the stub builds these members, so
   // the interface must carry them instead of hiding them behind a cast.
@@ -41,22 +43,38 @@ interface StubEl {
   removeChild(c: StubEl): StubEl;
   setAttribute(k: string, v: string): void;
   getAttribute(k: string): string | null;
+  removeAttribute(k: string): void;
   addEventListener(t: string, f: (ev: unknown) => void): void;
-  fire(t: string, ev?: unknown): void;
+  fire(t: string, ev?: Record<string, unknown>): void;
 }
 
-function makeEl(tag: string): StubEl {
+function makeEl(tag: string, initialAttrs: Record<string, string> = {}): StubEl {
+  const classes = new Set<string>();
   const el: StubEl = {
     tagName: tag.toUpperCase(),
     dataset: {} as Record<string, string>,
     style: {} as Record<string, string>,
-    attrs: {} as Record<string, string>,
+    attrs: { ...initialAttrs },
     children: [] as StubEl[],
     parentNode: null as StubEl | null,
     handlers: {} as Record<string, ((ev: unknown) => void)[]>,
     className: "",
+    classList: {
+      toggle(c: string, force?: boolean): void {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+        el.className = [...classes].join(" ");
+      },
+    },
     title: "",
     value: "",
+    checked: false,
     _text: "",
     get textContent(): string {
       return this._text + this.children.map((c) => c.textContent).join("");
@@ -87,12 +105,36 @@ function makeEl(tag: string): StubEl {
     getAttribute(k: string): string | null {
       return this.attrs[k] ?? null;
     },
+    removeAttribute(k: string): void {
+      delete this.attrs[k];
+      if (k.startsWith("data-")) {
+        delete this.dataset[k.slice(5)];
+      }
+    },
     addEventListener(t: string, f: (ev: unknown) => void): void {
       (this.handlers[t] ??= []).push(f);
     },
-    fire(t: string, ev: unknown = {}): void {
-      for (const f of this.handlers[t] ?? []) {
-        f(ev);
+    fire(t: string, ev: Record<string, unknown> = {}): void {
+      let stopped = false;
+      const origStop = typeof ev["stopPropagation"] === "function"
+        ? (ev["stopPropagation"] as () => void)
+        : undefined;
+      const event: Record<string, unknown> = {
+        preventDefault: () => {},
+        ...ev,
+        target: ev["target"] ?? this,
+        stopPropagation: () => {
+          stopped = true;
+          origStop?.();
+        },
+      };
+      let cur: StubEl | null = this;
+      while (cur !== null && !stopped) {
+        event["currentTarget"] = cur;
+        for (const f of cur.handlers[t] ?? []) {
+          f(event);
+        }
+        cur = cur.parentNode;
       }
     },
   };
@@ -102,11 +144,12 @@ function makeEl(tag: string): StubEl {
 
 interface Panel {
   post(data: unknown): void;
-  posted: { kind: string; name?: string; value?: string }[];
+  posted: { kind: string; name?: string; value?: string; query?: string }[];
   /** Value-cell text for a row, or undefined when the row is missing. */
   valueOf(name: string): string | undefined;
   rowNames(): string[];
   el(testid: string): StubEl;
+  getState(): unknown;
 }
 
 /**
@@ -171,11 +214,16 @@ function fakeClock(): FakeClockImpl {
 }
 
 function scriptOf(html: string): string {
-  const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+  const m = /<script\b[^>]*>([\s\S]*?)<\/script>/.exec(html);
   if (m === null) {
     throw new Error("variable panel html has no inline script");
   }
   return m[1] ?? "";
+}
+
+interface BootOptions {
+  initialState?: unknown;
+  raf?: (fn: () => void) => number;
 }
 
 /**
@@ -188,16 +236,23 @@ function boot(
   watched: readonly string[] = [],
   stripTestid?: string,
   clock?: FakeClockImpl,
+  opts?: BootOptions,
 ): Panel {
   // mount(webview) is called with NO watched-list argument, so the default
   // seed ([]) is what the product boots with.
-  const html = variablePanelHtml(watched);
+  const html = variablePanelHtml(watched, "test-nonce");
   const byId = new Map<string, StubEl>();
-  const markup = html.replace(/<script>[\s\S]*?<\/script>/g, "");
-  const re = /<(\w+)[^>]*?data-testid="([^"]+)"[^>]*>/g;
+  const markup = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+  const re = /<(\w+)([^>]*?)data-testid="([^"]+)"([^>]*)>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(markup)) !== null) {
-    byId.set(m[2] ?? "", makeEl(m[1] ?? "div"));
+    const attrsText = `${m[2] ?? ""} ${m[4] ?? ""}`;
+    const attrs: Record<string, string> = {};
+    const fmtM = /data-fmt="([^"]+)"/.exec(attrsText);
+    if (fmtM !== null) {
+      attrs["data-fmt"] = fmtM[1] ?? "";
+    }
+    byId.set(m[3] ?? "", makeEl(m[1] ?? "div", attrs));
   }
   for (const id of [
     "var-picker", "var-add", "var-remove", "var-search", "var-error",
@@ -216,7 +271,8 @@ function boot(
     byId.delete(stripTestid);
   }
 
-  const posted: { kind: string; name?: string; value?: string }[] = [];
+  const posted: { kind: string; name?: string; value?: string; query?: string }[] = [];
+  let savedState: unknown = opts?.initialState ?? null;
   const winHandlers: Record<string, ((ev: unknown) => void)[]> = {};
 
   const document = {
@@ -236,11 +292,16 @@ function boot(
 
   const sandbox = {
     document,
-    acquireVsCodeApi: () => ({ postMessage: (msg: { kind: string }) => posted.push(msg) }),
+    acquireVsCodeApi: () => ({
+      postMessage: (msg: { kind: string }) => posted.push(msg),
+      getState: () => savedState,
+      setState: (s: unknown) => { savedState = s; },
+    }),
     // a webview global, not an ECMAScript built-in, so the vm must supply it
     TextDecoder,
     console,
     ...(clock === undefined ? {} : { setTimeout: clock.setTimeout }),
+    ...(opts?.raf === undefined ? {} : { requestAnimationFrame: opts.raf }),
   };
   const windowStub = {
     addEventListener(t: string, f: (ev: unknown) => void): void {
@@ -255,6 +316,7 @@ function boot(
 
   return {
     posted,
+    getState: () => savedState,
     post(data: unknown): void {
       for (const f of winHandlers["message"] ?? []) {
         f({ data });
@@ -362,10 +424,10 @@ describe("variable panel live values", () => {
     }));
     p.post({ kind: "live-watchlist", names: [] });
     expect(p.rowNames()).toEqual(["sys", "sys.loop_hz"]);
-    expect(p.valueOf("sys")).toBe("1件");
+    expect(p.valueOf("sys")).toBe("{ loop_hz: - }");
   });
 
-  it("renders a struct group as a counted row that filters to its leaves on click", () => {
+  it("renders a struct group as a hierarchical tree row with live preview", () => {
     const p = boot();
     p.post(types({
       "debug.target_transform.vx": LEAF(),
@@ -373,19 +435,19 @@ describe("variable panel live values", () => {
     }));
     p.post({ kind: "live-watchlist", names: [] });
     expect(p.rowNames()).toEqual(["debug", "debug.target_transform", "debug.target_transform.vx", "debug.target_transform.vy"]);
-    expect(p.valueOf("debug")).toBe("2件");
-    expect(p.valueOf("debug.target_transform")).toBe("2件");
+    expect(p.valueOf("debug")).toBe("{ target_transform: {…} }");
+    expect(p.valueOf("debug.target_transform")).toBe("{ vx: -, vy: - }");
   });
 
   it("creates a row for every watched name before the first sample batch", () => {
     const p = boot();
     p.post(types({ "sys.loop_hz": LEAF() }));
     p.post({ kind: "live-watchlist", names: ["sys.loop_hz"] });
-    // No sample has arrived: the row must already exist with a placeholder,
-    // never a missing row or a blank value cell.
-    expect(p.rowNames()).toEqual(["sys.loop_hz", "sys"]);
+    // No sample has arrived: the parent struct wraps its watched child,
+    // and the leaf carries a placeholder rather than a blank cell.
+    expect(p.rowNames()).toEqual(["sys", "sys.loop_hz"]);
     expect(p.valueOf("sys.loop_hz")).toBe("-");
-    expect(p.valueOf("sys")).toBe("1件");
+    expect(p.valueOf("sys")).toBe("{ loop_hz: - }");
   });
 
   it("creates a row even for a watched name that collides with Object.prototype", () => {
@@ -397,7 +459,7 @@ describe("variable panel live values", () => {
     const p = boot();
     p.post(types({ constructor: LEAF(), "sys.loop_hz": LEAF() }));
     p.post({ kind: "live-watchlist", names: ["sys.loop_hz", "constructor"] });
-    expect(p.rowNames()).toEqual(["sys.loop_hz", "constructor", "sys"]);
+    expect(p.rowNames()).toEqual(["sys", "sys.loop_hz", "constructor"]);
     expect(p.valueOf("constructor")).toBe("-");
   });
 
@@ -491,7 +553,7 @@ describe("variable panel live values", () => {
     const p = boot([], "var-add");
     p.post(types({ "sys.loop_hz": LEAF() }));
     p.post({ kind: "live-watchlist", names: ["sys.loop_hz"] });
-    expect(p.rowNames()).toEqual(["sys.loop_hz", "sys"]);
+    expect(p.rowNames()).toEqual(["sys", "sys.loop_hz"]);
     p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", "0x00000ea7", 0)] });
     expect(p.valueOf("sys.loop_hz")).toBe("3751");
     p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", "0x00000ea8", 10)] });
@@ -516,18 +578,20 @@ describe("variable panel live values", () => {
     expect(watchedOf(p, "sys.a")).toBe("0");
   });
 
-  it("orders watched names first, marks them, and keeps unwatched rows searchable", () => {
+  it("orders watched trees first, marks them, and keeps unwatched rows searchable", () => {
     const p = boot();
     p.post(types({ "sys.c": LEAF(), "sys.a": LEAF(), "sys.b": LEAF() }));
     p.post({ kind: "live-watchlist", names: ["sys.c"] });
-    expect(p.rowNames()).toEqual(["sys.c", "sys", "sys.a", "sys.b"]);
+    expect(p.rowNames()).toEqual(["sys", "sys.a", "sys.b", "sys.c"]);
+    expect(watchedOf(p, "sys")).toBe("1");
     expect(watchedOf(p, "sys.c")).toBe("1");
     expect(watchedOf(p, "sys.a")).toBe("0");
     expect(watchedOf(p, "sys.b")).toBe("0");
-    // Search filters but never deletes: the unwatched rows are still there.
+    // Search filters while preserving ancestor struct rows.
     p.el("var-search").value = "sys.a";
     p.el("var-search").fire("input");
-    expect(p.rowNames()).toEqual(["sys.c", "sys", "sys.a", "sys.b"]);
+    expect(p.rowNames()).toEqual(["sys", "sys.a", "sys.b", "sys.c"]);
+    expect(hiddenOf(p, "sys")).toBe("0");
     expect(hiddenOf(p, "sys.a")).toBe("0");
     expect(hiddenOf(p, "sys.c")).toBe("1");
   });
@@ -802,5 +866,264 @@ describe("variable panel row lookup cost", () => {
     // The two rows near the END of the table still resolve and repaint.
     expect(p.valueOf(`sig${String(N - 2).padStart(4, "0")}`)).toBe("3751");
     expect(p.valueOf(`sig${String(N - 1).padStart(4, "0")}`)).toBe("42");
+  });
+});
+
+describe("variable panel struct tree, previews, formats & security", () => {
+  it("emits nonce-based CSP and safely escapes $-patterns in seed", () => {
+    const html = variablePanelHtml(["sym$$&foo"], "nonce-xyz-999");
+    expect(html).toContain("Content-Security-Policy");
+    expect(html).toContain("script-src 'nonce-nonce-xyz-999'");
+    expect(html).toContain('<script nonce="nonce-xyz-999">');
+    expect(() => new Script(scriptOf(html))).not.toThrow();
+    const p = boot(["sym$$&foo"]);
+    expect(p.rowNames()).toEqual(["sym$$&foo"]);
+  });
+
+  it("renders nested structs & arrays in true tree order with DWARF order, depth, relative labels & type badges", () => {
+    const p = boot();
+    p.post({
+      kind: "live-types",
+      tree: {
+        name: "motor",
+        type: "MotorState",
+        kind: "struct",
+        children: [
+          {
+            name: "pid",
+            type: "PidGains",
+            kind: "struct",
+            children: [
+              { name: "kp", type: "float", kind: "float" },
+              { name: "ki", type: "float", kind: "float" },
+              { name: "kd", type: "float", kind: "float" },
+            ],
+          },
+          {
+            name: "vel",
+            type: "float[3]",
+            kind: "array",
+            children: [
+              { name: "[0]", type: "float", kind: "float" },
+              { name: "[1]", type: "float", kind: "float" },
+              { name: "[2]", type: "float", kind: "float" },
+            ],
+          },
+        ],
+      },
+      index: {
+        "motor.pid.kp": LEAF({ kind: "float", type: "float" }),
+        "motor.pid.ki": LEAF({ kind: "float", type: "float" }),
+        "motor.pid.kd": LEAF({ kind: "float", type: "float" }),
+        "motor.vel[0]": LEAF({ kind: "float", type: "float" }),
+        "motor.vel[1]": LEAF({ kind: "float", type: "float" }),
+        "motor.vel[2]": LEAF({ kind: "float", type: "float" }),
+      },
+    });
+    expect(p.rowNames()).toEqual([
+      "motor",
+      "motor.pid",
+      "motor.pid.kp",
+      "motor.pid.ki",
+      "motor.pid.kd",
+      "motor.vel",
+      "motor.vel[0]",
+      "motor.vel[1]",
+      "motor.vel[2]",
+    ]);
+    // Depth attributes & padding-left indent
+    expect(rowTr(p, "motor").getAttribute("data-depth")).toBe("0");
+    expect(rowTr(p, "motor.pid").getAttribute("data-depth")).toBe("1");
+    expect(rowTr(p, "motor.pid.kp").getAttribute("data-depth")).toBe("2");
+    expect(rowTr(p, "motor.pid.kp").children[0]?.getAttribute("style")).toContain("padding-left:42px");
+    // Relative labels & C type badges
+    expect(rowTr(p, "motor").children[0]?.textContent).toContain("MotorState");
+    expect(rowTr(p, "motor.pid").children[0]?.textContent).toContain("PidGains");
+    expect(rowTr(p, "motor.vel").children[0]?.textContent).toContain("float[3]");
+    expect(rowTr(p, "motor.pid.kp").children[0]?.textContent).toContain("kp");
+    expect(rowTr(p, "motor.vel[0]").children[0]?.textContent).toContain("[0]");
+  });
+
+  it("updates live struct and array summary previews when descendant leaves change (even when collapsed)", () => {
+    const p = boot();
+    p.post(types({
+      "motor.pid.kp": LEAF(),
+      "motor.pid.ki": LEAF(),
+      "motor.arr[0]": LEAF(),
+      "motor.arr[1]": LEAF(),
+    }));
+    p.post({ kind: "live-watchlist", names: ["motor.pid.kp", "motor.pid.ki", "motor.arr[0]", "motor.arr[1]"] });
+
+    // Collapse motor.pid via its twisty button
+    const twisty = rowTr(p, "motor.pid").children[0]!.children[0]!.children[0]!;
+    twisty.fire("click");
+    expect(rowTr(p, "motor.pid").getAttribute("aria-expanded")).toBe("false");
+    expect(hiddenOf(p, "motor.pid.kp")).toBe("1");
+
+    // Live samples arrive while motor.pid is collapsed: summary preview still updates live!
+    p.post({
+      kind: "live-sample",
+      samples: [
+        sample("motor.pid.kp", "0x0000000a", 0),
+        sample("motor.pid.ki", "0x00000014", 0),
+        sample("motor.arr[0]", "0x00000001", 0),
+        sample("motor.arr[1]", "0x00000002", 0),
+      ],
+    });
+    expect(p.valueOf("motor.pid")).toBe("{ ki: 20, kp: 10 }");
+    expect(p.valueOf("motor.arr")).toBe("[1, 2]");
+  });
+
+  it("Watched Only preserves ancestor struct/array wrappers around watched leaves", () => {
+    const p = boot();
+    p.post(types({
+      "motor.pid.kp": LEAF(),
+      "motor.pid.ki": LEAF(),
+      "sensor.imu": LEAF(),
+    }));
+    p.post({ kind: "live-watchlist", names: ["motor.pid.kp"] });
+
+    p.el("var-only-watched").checked = true;
+    p.el("var-only-watched").fire("change");
+
+    expect(hiddenOf(p, "motor")).toBe("0");
+    expect(hiddenOf(p, "motor.pid")).toBe("0");
+    expect(hiddenOf(p, "motor.pid.kp")).toBe("0");
+    expect(hiddenOf(p, "motor.pid.ki")).toBe("1");
+    expect(hiddenOf(p, "sensor")).toBe("1");
+    expect(hiddenOf(p, "sensor.imu")).toBe("1");
+  });
+
+  it("group row x removes all watched descendants and 📈 plots the struct prefix", () => {
+    const p = boot();
+    p.post(types({
+      "motor.pid.kp": LEAF(),
+      "motor.pid.ki": LEAF(),
+      "other.val": LEAF(),
+    }));
+    p.post({ kind: "live-watchlist", names: ["motor.pid.kp", "motor.pid.ki", "other.val"] });
+
+    const ops = rowTr(p, "motor.pid").children[3]!;
+    const delBtn = ops.children[1]!;
+    const plotBtn = ops.children[2]!;
+
+    plotBtn.fire("click");
+    expect(p.posted).toEqual([{ kind: "var-plot", name: "motor.pid" }]);
+
+    delBtn.fire("click");
+    expect(p.posted.slice(1)).toEqual([
+      { kind: "var-remove", name: "motor.pid.kp" },
+      { kind: "var-remove", name: "motor.pid.ki" },
+    ]);
+    expect(watchedOf(p, "motor.pid.kp")).toBe("0");
+    expect(watchedOf(p, "motor.pid.ki")).toBe("0");
+    expect(watchedOf(p, "other.val")).toBe("1");
+  });
+
+  it("direct expression entry adds exact struct/leaf directly and falls back to QuickPick otherwise", () => {
+    const p = boot();
+    p.post(types({ "motor.pid.kp": LEAF(), "motor.pid.ki": LEAF() }));
+    p.post({ kind: "live-watchlist", names: [] });
+
+    // Exact struct expression adds all leaves directly
+    p.el("var-picker").value = "motor.pid";
+    p.el("var-add").fire("click");
+    expect(p.posted).toEqual([
+      { kind: "var-add", name: "motor.pid.ki" },
+      { kind: "var-add", name: "motor.pid.kp" },
+    ]);
+    expect(p.el("var-picker").value).toBe("");
+
+    // Partial / unknown expression falls back to QuickPick
+    p.el("var-picker").value = "motor.";
+    p.el("var-add").fire("click");
+    expect(p.posted[p.posted.length - 1]).toEqual({ kind: "var-pick", query: "motor." });
+  });
+
+  it("cycles Dec -> Hex -> Bin on leaf value click and supports global format pills", () => {
+    const p = boot();
+    p.post(types({ "reg.ctrl": LEAF({ size: 1, signed: false, type: "uint8_t" }) }));
+    p.post({ kind: "live-watchlist", names: ["reg.ctrl"] });
+    p.post({ kind: "live-sample", samples: [sample("reg.ctrl", "0x5a", 0)] });
+
+    const vcell = rowTr(p, "reg.ctrl").children[1]!;
+    expect(vcell.textContent).toBe("90");
+    expect(vcell.getAttribute("data-fmt")).toBe("dec");
+
+    vcell.fire("click");
+    expect(vcell.textContent).toBe("0x5a");
+    expect(vcell.getAttribute("data-fmt")).toBe("hex");
+
+    vcell.fire("click");
+    expect(vcell.textContent).toBe("0b0101_1010");
+    expect(vcell.getAttribute("data-fmt")).toBe("bin");
+
+    vcell.fire("keydown", { key: "Enter" });
+    expect(vcell.textContent).toBe("90");
+    expect(vcell.getAttribute("data-fmt")).toBe("dec");
+
+    // Global Bin pill switches all leaves to Bin
+    p.el("var-fmt-bin").fire("click");
+    expect(vcell.textContent).toBe("0b0101_1010");
+  });
+
+  it("tree-aware search finds leaves inside collapsed structs and restores collapsed state when cleared", () => {
+    const p = boot();
+    p.post(types({ "motor.pid.kp": LEAF(), "sensor.temp": LEAF() }));
+    p.post({ kind: "live-watchlist", names: [] });
+
+    // Collapse all structs
+    p.el("var-collapse-all").fire("click");
+    expect(hiddenOf(p, "motor.pid")).toBe("1");
+    expect(hiddenOf(p, "motor.pid.kp")).toBe("1");
+
+    // Search for "kp" finds leaf inside collapsed motor -> motor.pid and reveals ancestor chain
+    p.el("var-search").value = "kp";
+    p.el("var-search").fire("input");
+    expect(hiddenOf(p, "motor")).toBe("0");
+    expect(hiddenOf(p, "motor.pid")).toBe("0");
+    expect(hiddenOf(p, "motor.pid.kp")).toBe("0");
+    expect(hiddenOf(p, "sensor")).toBe("1");
+
+    // Clearing search restores collapsed state
+    p.el("var-search-clear").fire("click");
+    expect(hiddenOf(p, "motor")).toBe("0");
+    expect(hiddenOf(p, "motor.pid")).toBe("1");
+    expect(hiddenOf(p, "motor.pid.kp")).toBe("1");
+  });
+
+  it("uses single delegated listeners on tbody, preserves draft writes, persists state, and uses rAF", () => {
+    const rafQueue: (() => void)[] = [];
+    const p = boot([], undefined, undefined, {
+      raf: (fn) => { rafQueue.push(fn); return rafQueue.length; },
+    });
+    p.post(types({ "motor.kp": LEAF(), "motor.ki": LEAF() }));
+    p.post({ kind: "live-watchlist", names: ["motor.kp"] });
+
+    // Zero per-row event listeners (all delegated on tbody)
+    for (const tr of p.el("var-rows").children) {
+      expect(Object.keys(tr.handlers).length).toBe(0);
+      for (const td of tr.children) {
+        expect(Object.keys(td.handlers).length).toBe(0);
+      }
+    }
+
+    // Draft write text survives watchlist rebuild
+    writeInputOf(p, "motor.kp").value = "3.14";
+    p.post({ kind: "live-watchlist", names: ["motor.kp", "motor.ki"] });
+    expect(writeInputOf(p, "motor.kp").value).toBe("3.14");
+
+    // requestAnimationFrame coalescing
+    p.post({ kind: "live-sample", samples: [sample("motor.kp", "0x00000001", 0)] });
+    p.post({ kind: "live-sample", samples: [sample("motor.kp", "0x00000002", 5)] });
+    expect(rafQueue.length).toBe(1);
+    expect(p.valueOf("motor.kp")).toBe("-");
+    rafQueue.shift()!();
+    expect(p.valueOf("motor.kp")).toBe("2");
+
+    // UI state persisted via vscode.setState
+    p.el("var-collapse-all").fire("click");
+    const st = p.getState() as { collapsed?: Record<string, boolean> };
+    expect(st.collapsed?.["motor"]).toBe(true);
   });
 });

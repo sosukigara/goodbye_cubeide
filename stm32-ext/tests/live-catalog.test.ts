@@ -39,7 +39,7 @@ import {
   partitionOutOfWindowSymbols,
   resolveWatchlist,
 } from "../src/live/manager.js";
-import { findSymbol } from "../src/live/elfResolver.js";
+import { findSymbol, parseElfResolutionJson } from "../src/live/elfResolver.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extensionSource = readFileSync(join(here, "../src/extension.ts"), "utf8");
@@ -303,5 +303,85 @@ describe("the sidecar still receives only the watched subset", () => {
       ...split.outOfWindowAsExtras.map((e) => e.name),
     ].sort();
     expect(covered).toEqual(["robot.physical_yaw", "tuner.kp"]);
+  });
+});
+
+describe("parseElfResolutionJson preserves catalog roots, index, bitfield enums, and char kinds", () => {
+  it("preserves roots, index, catalogSkipped, and TypeNode metadata", () => {
+    const raw = JSON.stringify({
+      elf: "fw.elf",
+      base: "0x20000000",
+      size: 64,
+      end: "0x20000040",
+      has_debug_info: true,
+      backend: "pyelftools",
+      symbols: [
+        {
+          name: "flags.mode",
+          address: "0x20000000",
+          offset: 0,
+          size: 1,
+          type: "DriveMode",
+          kind: "bitfield",
+          signed: false,
+          bit_size: 3,
+          bit_offset: 0,
+          enumerators: [{ name: "IDLE", value: 0 }, { name: "RUN", value: 1 }],
+        },
+        { name: "ch", address: "0x20000004", offset: 4, size: 1, type: "char", signed: true },
+        { name: "p_str", address: "0x20000008", offset: 8, size: 4, type: "char *", signed: false },
+        { name: "label", address: "0x2000000c", offset: 12, size: 8, type: "char[8]", signed: false },
+      ],
+      index: {
+        "flags.mode": {
+          size: 1,
+          kind: "bitfield",
+          signed: false,
+          type: "DriveMode",
+          bit_size: 3,
+          bit_offset: 0,
+          enumerators: [{ name: "IDLE", value: 0 }, { name: "RUN", value: 1 }],
+        },
+      },
+      roots: [
+        {
+          name: "dma_buf",
+          path: "dma_buf",
+          offset: 0,
+          display: "dma_buf",
+          address: "0x20001000",
+          size: 200,
+          type: "uint8_t[200]",
+          kind: "array",
+          signed: false,
+          truncated: true,
+          totalElements: 200,
+          children: [],
+        },
+      ],
+      catalog_skipped: 3,
+      unresolved: [],
+    });
+    const res = parseElfResolutionJson(raw);
+    expect(res.catalogSkipped).toBe(3);
+    expect(res.roots).toHaveLength(1);
+    expect(res.roots?.[0]?.path).toBe("dma_buf");
+    expect(res.roots?.[0]?.offset).toBe(0);
+    expect(res.roots?.[0]?.display).toBe("dma_buf");
+    expect(res.roots?.[0]?.truncated).toBe(true);
+    expect(res.roots?.[0]?.totalElements).toBe(200);
+    // Bitfield with enum underlying type keeps enumerators
+    expect(findSymbol(res, "flags.mode")?.enumerators).toEqual([
+      { name: "IDLE", value: 0 },
+      { name: "RUN", value: 1 },
+    ]);
+    expect(res.index?.["flags.mode"]?.enumerators).toEqual([
+      { name: "IDLE", value: 0 },
+      { name: "RUN", value: 1 },
+    ]);
+    // Scalar char and char* are scalar, not string; char[8] is string
+    expect(findSymbol(res, "ch")?.kind).toBe("scalar");
+    expect(findSymbol(res, "p_str")?.kind).toBe("scalar");
+    expect(findSymbol(res, "label")?.kind).toBe("string");
   });
 });

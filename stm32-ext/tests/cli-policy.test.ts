@@ -1,15 +1,17 @@
 // CLI write-confirmation gate + audit: every branch of src/cli/policy.ts,
 // driven through injected deps (no real TTY, no real ~/.local writes).
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MOTOR_DRIVE_WARNING } from "../src/live/allowlist.js";
 import {
   appendAuditToFile,
   buildWriteInput,
+  defaultAuditDir,
   gateWrite,
   MAX_AUDIT_LINES,
+  sanitizeAuditLine,
   type PolicyDeps,
 } from "../src/cli/policy.js";
 
@@ -246,5 +248,37 @@ describe("appendAuditToFile", () => {
     lines.pop();
     expect(lines).toHaveLength(50);
     expect(lines[0]).toContain("[live-write]");
+  });
+
+  it("sanitizes CR/LF and control characters to prevent audit log injection", async () => {
+    const c = capture({ isTTY: false });
+    const v = await gateWrite("sys.u32", "0x200000bc", 4, "1\n[live-write] forged\r\x1b[31m", { yes: true }, c.deps);
+    expect(v.ok).toBe(true);
+    expect(v.audit).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(c.appended[0]).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(sanitizeAuditLine("a\nb\rc\x07d")).toBe("a b c d");
+
+    const dir = mkdtempSync(join(tmpdir(), "stm32-cli-policy-san-"));
+    const file = join(dir, "audit.log");
+    appendAuditToFile("line1\nforged-line2", file);
+    const lines = readFileSync(file, "utf8").split("\n");
+    lines.pop();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe("line1 forged-line2");
+  });
+
+  it("atomic trim leaves no stray temp files behind", () => {
+    const dir = mkdtempSync(join(tmpdir(), "stm32-cli-policy-atomic-"));
+    const file = join(dir, "audit.log");
+    for (let i = 0; i < MAX_AUDIT_LINES + 5; i++) {
+      appendAuditToFile(`[live-write] line-${i}`, file);
+    }
+    expect(readdirSync(dir)).toEqual(["audit.log"]);
+  });
+
+  it("defaultAuditDir respects XDG_STATE_HOME when set and non-blank", () => {
+    expect(defaultAuditDir({ XDG_STATE_HOME: "/state/x" }, "/home/u")).toBe("/state/x/stm32-cli");
+    expect(defaultAuditDir({ XDG_STATE_HOME: "   " }, "/home/u")).toBe("/home/u/.local/state/stm32-cli");
+    expect(defaultAuditDir({}, "/home/u")).toBe("/home/u/.local/state/stm32-cli");
   });
 });

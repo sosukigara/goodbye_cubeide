@@ -4,11 +4,13 @@
 import { describe, expect, it } from "vitest";
 import { Script } from "node:vm";
 import { graphPanelHtml } from "../src/live/graphPanel.js";
+import { variablePanelHtml } from "../src/live/variablePanel.js";
+import { buildPanelHtml } from "../src/live/buildPanel.js";
 import { renderSidebar, SIDEBAR_PANEL_DEFAULT_STATE } from "../src/panels/sidebar.js";
 
 function scriptsOf(html: string): string[] {
   const out: string[] = [];
-  const re = /<script>([\s\S]*?)<\/script>/g;
+  const re = /<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     out.push(m[1] ?? "");
@@ -19,6 +21,8 @@ function scriptsOf(html: string): string[] {
 const PANELS: [string, () => string][] = [
   ["sidebar", () => renderSidebar(SIDEBAR_PANEL_DEFAULT_STATE)],
   ["graph", () => graphPanelHtml(["sys.loop_hz"])],
+  ["variable", () => variablePanelHtml([])],
+  ["build", () => buildPanelHtml({ state: { status: "idle", buildPercent: 0, elfPath: "", diagnostics: [] } })],
 ];
 
 describe("panel script syntax audit", () => {

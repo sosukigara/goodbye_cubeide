@@ -56,19 +56,61 @@ export function ancestorsOf(path: string): string[] {
   return out;
 }
 
+const LIBC_INTERNAL_ROOTS = new Set([
+  "_impure_ptr",
+  "_impure_data",
+  "_global_impure_ptr",
+  "_reent",
+  "_edata",
+  "_ebss",
+  "_estack",
+  "_sdata",
+  "_sbss",
+  "_sidata",
+  "_etext",
+  "_end",
+  "_sbrk",
+  "_Min_Heap_Size",
+  "_Min_Stack_Size",
+]);
+
 /**
- * Compiler, C++ mangled and libc internals never belong in a human-facing
- * variable list (`_ZN...`, `__sf`, `..._M_elems...`). Explicitly added names
- * bypass this; only the auto-generated catalog rows are filtered.
+ * Compiler, C++ ABI runtime, and libc internals never belong in a human-facing
+ * variable list (`__sf`, `__dso_handle`, `_impure_ptr`, `_ZTI...`, `_ZTV...`,
+ * `_ZN10__cxxabiv1...`, `.L*`). User C++ mangled globals (`_ZN5robot5stateE`)
+ * and `std::array` elements (`foo._M_elems[0]`) are preserved.
  */
 export function isNoiseVariable(name: string): boolean {
   if (name === "") {
     return true;
   }
-  if (name.charAt(0) === "_") {
+  if (name.startsWith(".L") || name.startsWith("__")) {
     return true;
   }
-  return name.indexOf("._M_") >= 0;
+  if (name.startsWith("_Z")) {
+    if (
+      name.startsWith("_ZTI")
+      || name.startsWith("_ZTV")
+      || name.startsWith("_ZTS")
+      || name.startsWith("_ZGV")
+      || name.startsWith("_ZTT")
+      || name.startsWith("_ZTh")
+      || name.startsWith("_ZTv")
+      || name.indexOf("__cxxabiv1") >= 0
+    ) {
+      return true;
+    }
+    return false;
+  }
+  let root = name;
+  for (let i = 0; i < name.length; i += 1) {
+    const ch = name.charCodeAt(i);
+    if (ch === 46 || ch === 91) {
+      root = name.slice(0, i);
+      break;
+    }
+  }
+  return LIBC_INTERNAL_ROOTS.has(root);
 }
 
 /**
@@ -212,11 +254,21 @@ export const NAME_PATH_JS: string = [
   "  }",
   "  return out;",
   "}",
+  "var NP_LIBC_NOISE = { _impure_ptr: 1, _impure_data: 1, _global_impure_ptr: 1, _reent: 1, _edata: 1, _ebss: 1, _estack: 1, _sdata: 1, _sbss: 1, _sidata: 1, _etext: 1, _end: 1, _sbrk: 1, _Min_Heap_Size: 1, _Min_Stack_Size: 1 };",
   "function npIsNoise(name) {",
   "  var s = String(name === undefined || name === null ? '' : name);",
   "  if (s === '') return true;",
-  "  if (s.charAt(0) === '_') return true;",
-  "  return s.indexOf('._M_') >= 0;",
+  "  if (s.indexOf('.L') === 0 || s.indexOf('__') === 0) return true;",
+  "  if (s.indexOf('_Z') === 0) {",
+  "    if (s.indexOf('_ZTI') === 0 || s.indexOf('_ZTV') === 0 || s.indexOf('_ZTS') === 0 || s.indexOf('_ZGV') === 0 || s.indexOf('_ZTT') === 0 || s.indexOf('_ZTh') === 0 || s.indexOf('_ZTv') === 0 || s.indexOf('__cxxabiv1') >= 0) return true;",
+  "    return false;",
+  "  }",
+  "  var root = s;",
+  "  for (var i = 0; i < s.length; i += 1) {",
+  "    var c = s.charAt(i);",
+  "    if (c === '.' || c === '[') { root = s.slice(0, i); break; }",
+  "  }",
+  "  return Object.prototype.hasOwnProperty.call(NP_LIBC_NOISE, root);",
   "}",
   "function npIsUnder(name, prefix) {",
   "  var n = String(name);",

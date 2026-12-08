@@ -1,4 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { stubCliOnPath } from "./helpers/stub-cli.js";
 import {
   DEFAULT_FLASH_SETTINGS,
@@ -32,6 +35,13 @@ describe("CLI auto-detect + verbose details", () => {
     const r = resolveCliPath("/opt/st/fake/STM32_Programmer_CLI");
     expect(r.cli).toBe("/opt/st/fake/STM32_Programmer_CLI");
     expect(r.searched).toEqual(["/opt/st/fake/STM32_Programmer_CLI"]);
+  });
+  it.skipIf(process.platform === "win32")("rejects non-executable files on POSIX", () => {
+    const dir = mkdtempSync(join(tmpdir(), "stm32ext-nonexec-"));
+    const nonExec = join(dir, "STM32_Programmer_CLI");
+    writeFileSync(nonExec, "#!/bin/sh\n", { mode: 0o644 });
+    const r = resolveCliPath(nonExec);
+    expect(r.found).toBe(false);
   });
   it("dry-run result carries detail lines (elf/cli/settings/argv)", async () => {
     const res = await runFlash(

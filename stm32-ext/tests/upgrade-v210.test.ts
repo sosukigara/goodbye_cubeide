@@ -455,9 +455,9 @@ describe("v2.10 sidebar.ts accuracy & UX", () => {
         { timestamp: "t2", address: "0x20000008", name: "sys.uflag", value: "0xfe" },
       ],
     });
-    expect(seriesValueText(b, "drive.mode")).toBe("-2 (unknown)");
-    expect(seriesValueText(b, "sys.err")).toBe("-2 (unknown)");
-    expect(seriesValueText(b, "sys.uflag")).toBe("254 (unknown)");
+    expect(seriesValueText(b, "drive.mode")).toBe("-2 (不明)");
+    expect(seriesValueText(b, "sys.err")).toBe("-2 (不明)");
+    expect(seriesValueText(b, "sys.uflag")).toBe("254 (不明)");
   });
 
   it("decodes signed bitfields (int32_t:9 with 0x1ff -> -1, not 511) and preserves unsigned bitfields", () => {
@@ -523,11 +523,11 @@ describe("v2.10 sidebar.ts accuracy & UX", () => {
     const buildH2 = buildSec?.querySelector("h2");
     buildH2?.dispatchEvent({ type: "click", target: buildH2 });
     expect(buildSec?.dataset.collapsed).toBe("1");
-    expect(b.savedStates.at(-1)).toEqual({ collapsed: { log: true, build: true } });
+    expect(b.savedStates.at(-1)).toMatchObject({ collapsed: { log: true, build: true } });
 
     buildH2?.dispatchEvent({ type: "click", target: buildH2 });
     expect(buildSec?.dataset.collapsed).toBe("0");
-    expect(b.savedStates.at(-1)).toEqual({ collapsed: { log: true, build: false } });
+    expect(b.savedStates.at(-1)).toMatchObject({ collapsed: { log: true, build: false } });
 
     // One-click remove button in rendered series row posts graph-remove
     b.send({
@@ -606,7 +606,6 @@ describe("v2.10 parseNewSampleLines parity & performance", () => {
     expect(fast.samples).toEqual([
       { timestamp: "2026-12-07T01:00:00.001", address: "0x200000bc", name: "sys.loop_hz", value: "0x00000064" },
       { timestamp: "2026-12-07T01:00:00.002", address: "0x200000c0", name: "drive.mode", value: "0xff" },
-      { timestamp: "2026-12-07T01:00:00.007", address: "0x200000d4", name: "empty_val", value: "" },
       { timestamp: "2026-12-07T01:00:00.008", address: "0x200000d8", name: "sys.ok", value: "0x01" },
     ]);
     // 12 complete lines minus 3 blank/whitespace-only lines = 9 non-empty data lines

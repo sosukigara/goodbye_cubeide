@@ -160,7 +160,7 @@ describe("audit1 defect 5: decodeValue never throws on a non-4/8-byte float", ()
     const f4: LeafMeta = { size: 4, kind: "float", signed: true, type: "float" };
     expect(decodeValue("0x3f800000", f4)).toBe("1.00000");
     const f8: LeafMeta = { size: 8, kind: "float", signed: true, type: "double" };
-    expect(decodeValue("0x3ff0000000000000", f8)).toBe("1.00000");
+    expect(decodeValue("0x3ff0000000000000", f8)).toBe("1.00000000000");
     const s: LeafMeta = { size: 2, kind: "string", signed: false, type: "char[2]", length: 2 };
     expect(decodeValue("0x4241", s)).toBe("AB");
   });

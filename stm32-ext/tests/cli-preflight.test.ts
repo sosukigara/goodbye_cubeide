@@ -1,8 +1,11 @@
 // CLI probe preflight: every branch of src/cli/preflight.ts, driven through
 // injected deps (no real pids, no real `ps`, no real /tmp lock writes).
 import { describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   CUBEIDE_RUNNING_MESSAGE,
+  LIVE_LOCK_PATH,
   PREFLIGHT_EXIT_CODE,
   PROBE_BUSY_MESSAGE,
   checkPreflight,
@@ -154,5 +157,9 @@ describe("refusal contract", () => {
     const corrupt = capture({ readLockText: () => "not json" });
     await checkPreflight(corrupt.deps);
     expect(corrupt.alivePids).toHaveLength(0);
+  });
+
+  it("derives LIVE_LOCK_PATH from os.tmpdir() instead of hardcoded /tmp", () => {
+    expect(LIVE_LOCK_PATH).toBe(join(tmpdir(), "stm32ext-live.lock"));
   });
 });

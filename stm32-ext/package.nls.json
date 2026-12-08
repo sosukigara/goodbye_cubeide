@@ -1,0 +1,23 @@
+{
+  "cmd.showProject.title": "STM32: Show Project Panel",
+  "cmd.showBuild.title": "STM32: Open Build Panel",
+  "cmd.showFlash.title": "STM32: Show Flash Panel",
+  "cmd.showLive.title": "STM32: Open Live Variables Panel",
+  "cmd.showVariables.title": "STM32: Open Variables Panel",
+  "cmd.showGraph.title": "STM32: Open Oscilloscope Graph Panel",
+  "cmd.showLog.title": "STM32: Show Log Panel",
+  "cmd.flash.title": "STM32: Flash ELF (Verify)",
+  "cmd.buildAndFlash.title": "STM32: Build and Flash (Auto-Select ELF + Verify)",
+  "cmd.selectProject.title": "STM32: Select Target Project",
+  "cmd.diagnose.title": "STM32: Diagnose (Toolchain / Probe / Settings)",
+  "cmd.build.title": "STM32: Build (Ninja + ccache)",
+  "cmd.openBuildDiag.title": "STM32: Open Build Diagnostic Location",
+  "cfg.flashTool.desc": "Flashing backend. 'pyocd' (recommended) shares the live-monitoring library with no extra vendor installer; 'cubeprogr' uses STM32_Programmer_CLI.",
+  "cfg.cliPath.desc": "Path to STM32CubeProgrammer CLI (STM32_Programmer_CLI). Used only when stm32ext.flashTool is 'cubeprogr'.",
+  "cfg.probe.desc": "Recorded debug probe type. Both pyOCD and CubeProgrammer auto-select the connected probe; this setting is kept for configuration validation.",
+  "cfg.interface.desc": "Debug interface protocol (SWD or JTAG). Default: SWD.",
+  "cfg.resetMode.desc": "Reset strategy for pyOCD flashing. 'connect-under-reset' passes --connect under-reset; 'none' passes --no-reset. CubeProgrammer always uses -rst.",
+  "cfg.pollHz.desc": "Live variable polling rate in Hz (1-200). Default: 100 Hz.",
+  "cfg.uiFontPx.desc": "Base font size (px) for the STM32 sidebar (12-16). Updates dynamically when changed.",
+  "cfg.autoSetup.desc": "Automatically provision missing Python tools (ninja, pyocd, pyelftools) inside an isolated extension-managed venv on startup without touching system Python. arm-none-eabi-gcc and python3 remain manual."
+}

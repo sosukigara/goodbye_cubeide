@@ -1,8 +1,9 @@
 {
   "name": "stm32-ext",
   "displayName": "STM32 Extension (goodbye_cubeide)",
-  "description": "Build, flash, and live-monitor generic STM32 projects from VSCode: Ninja+ccache builds, one-click CubeProgrammer flash with verify, up-to-200Hz live variables with graph + CSV. Native VSCode UI, 6 fixed panels.",
-  "version": "2.1.0",
+  "description": "Build, flash, and live-monitor STM32 projects in VS Code: Ninja+ccache builds, one-click pyOCD (default) or CubeProgrammer flash with verify, Command Center sidebar, hierarchical Struct Live Expressions up to 200Hz, and real-time Oscilloscope graph with CSV export.",
+  "version": "2.2.0",
+  "icon": "resources/icon.png",
   "publisher": "goodbye-cubeide",
   "author": "so sukigara",
   "license": "MIT",
@@ -19,40 +20,21 @@
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages",
     "Debuggers",
+    "Visualization",
     "Other"
   ],
   "keywords": [
     "stm32",
     "embedded",
     "cortex-m",
+    "pyocd",
     "cubeprogrammer",
     "st-link",
     "live-watch",
     "ninja"
   ],
-  "activationEvents": [
-    "onView:stm32ext-project",
-    "onView:stm32ext-build",
-    "onView:stm32ext-flash",
-    "onView:stm32ext-live",
-    "onView:stm32ext-graph",
-    "onView:stm32ext-log",
-    "onCommand:stm32ext.showProject",
-    "onCommand:stm32ext.showBuild",
-    "onCommand:stm32ext.showFlash",
-    "onCommand:stm32ext.showLive",
-    "onCommand:stm32ext.showVariables",
-    "onCommand:stm32ext.showGraph",
-    "onCommand:stm32ext.showLog",
-    "onCommand:stm32ext.flash",
-    "onCommand:stm32ext.buildAndFlash",
-    "onCommand:stm32ext.selectProject",
-    "onCommand:stm32ext.diagnose",
-    "onCommand:stm32ext.build",
-    "onCommand:stm32ext.openBuildDiag"
-  ],
+  "activationEvents": [],
   "main": "./out/extension.js",
   "bin": {
     "stm32": "./out/cli/stm32.js"
@@ -73,57 +55,65 @@
     "commands": [
       {
         "command": "stm32ext.showProject",
-        "title": "STM32: プロジェクトパネルを表示"
+        "title": "%cmd.showProject.title%"
       },
       {
         "command": "stm32ext.showBuild",
-        "title": "STM32: ビルドパネルを表示"
+        "title": "%cmd.showBuild.title%"
       },
       {
         "command": "stm32ext.showFlash",
-        "title": "STM32: 書き込みパネルを表示"
+        "title": "%cmd.showFlash.title%"
       },
       {
         "command": "stm32ext.showLive",
-        "title": "STM32: 監視変数パネルを表示"
+        "title": "%cmd.showLive.title%"
       },
       {
         "command": "stm32ext.showVariables",
-        "title": "STM32: 変数パネルを開く"
+        "title": "%cmd.showVariables.title%"
       },
       {
         "command": "stm32ext.showGraph",
-        "title": "STM32: グラフパネルを開く"
+        "title": "%cmd.showGraph.title%"
       },
       {
         "command": "stm32ext.showLog",
-        "title": "STM32: ログパネルを表示"
+        "title": "%cmd.showLog.title%"
       },
       {
         "command": "stm32ext.flash",
-        "title": "STM32: ELF を書き込む (確認 + 検証)"
+        "title": "%cmd.flash.title%"
       },
       {
         "command": "stm32ext.buildAndFlash",
-        "title": "STM32: ビルドしてから書き込む (ELF 自動選択・確認 + 検証)"
+        "title": "%cmd.buildAndFlash.title%"
       },
       {
         "command": "stm32ext.selectProject",
-        "title": "STM32: 対象プロジェクトを選択"
+        "title": "%cmd.selectProject.title%"
       },
       {
         "command": "stm32ext.diagnose",
-        "title": "STM32: 診断 (CubeIDE / CLI / 設定)"
+        "title": "%cmd.diagnose.title%"
       },
       {
         "command": "stm32ext.build",
-        "title": "STM32: ビルド (Ninja + ccache)"
+        "title": "%cmd.build.title%"
       },
       {
         "command": "stm32ext.openBuildDiag",
-        "title": "STM32: ビルドエラーの位置を開く"
+        "title": "%cmd.openBuildDiag.title%"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "stm32ext.openBuildDiag",
+          "when": "false"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "stm32ext.build",
@@ -206,12 +196,12 @@
             "cubeprogr"
           ],
           "default": "pyocd",
-          "description": "書き込みツール。pyocd (推奨) は live 監視と同じライブラリで追加インストール不要。cubeprogr は STM32CubeProgrammer_CLI を使用。"
+          "description": "%cfg.flashTool.desc%"
         },
         "stm32ext.cliPath": {
           "type": "string",
           "default": "STM32_Programmer_CLI",
-          "description": "Path to STM32CubeProgrammer CLI (STM32_Programmer_CLI). flashTool=cubeprogr のときのみ使用。"
+          "description": "%cfg.cliPath.desc%"
         },
         "stm32ext.probe": {
           "type": "string",
@@ -220,7 +210,7 @@
             "J-LINK"
           ],
           "default": "ST-LINK",
-          "description": "記録用のプローブ種別。書き込み経路 (pyocd / CubeProgrammer) はどちらも接続中のプローブを自動選択するため、この値はコマンドラインに入りません。設定が空だと操作を止める検査の対象です。"
+          "description": "%cfg.probe.desc%"
         },
         "stm32ext.interface": {
           "type": "string",
@@ -229,7 +219,7 @@
             "JTAG"
           ],
           "default": "SWD",
-          "description": "Debug interface. Default SWD."
+          "description": "%cfg.interface.desc%"
         },
         "stm32ext.resetMode": {
           "type": "string",
@@ -241,26 +231,26 @@
             "none"
           ],
           "default": "connect-under-reset",
-          "description": "pyOCD 経路のリセット戦略。connect-under-reset は --connect under-reset、none は --no-reset になります。CubeProgrammer 経路は常に -rst で、この設定は効きません。"
+          "description": "%cfg.resetMode.desc%"
         },
         "stm32ext.pollHz": {
           "type": "number",
           "default": 100,
           "minimum": 1,
           "maximum": 200,
-          "description": "Live polling rate in Hz. Default 100Hz, up to 200Hz (G8/G12)."
+          "description": "%cfg.pollHz.desc%"
         },
         "stm32ext.uiFontPx": {
           "type": "number",
           "default": 15,
           "minimum": 12,
           "maximum": 16,
-          "description": "サイドバーの基本文字サイズ(px)。値列と操作列はこの値に追従して切れません。大きくすると変数名の列が短くなります。上限は、300px のサイドバーで変数名の意味のある部分が読める限界(実測で名前列は約 11 文字)です。変更後は Developer: Reload Window(または再起動)が必要です。サイドバーの HTML は 1 度だけ生成されるためです。"
+          "description": "%cfg.uiFontPx.desc%"
         },
         "stm32ext.autoSetup": {
           "type": "boolean",
           "default": true,
-          "description": "起動時に不足ツールを自動で導入します。拡張のストレージ内に専用 venv を作り、ninja / pyocd / pyelftools を pip で入れます(システム Python には触れません)。arm-none-eabi-gcc と python3 は自動で導入できないため対象外です。無効にすると導入せずに不足の通知だけを出します。"
+          "description": "%cfg.autoSetup.desc%"
         }
       }
     }

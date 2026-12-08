@@ -2,11 +2,15 @@
 .vscode-test/
 src/**
 tests/**
+docs/**
+scripts/hw-validate.sh
 vitest.config.ts
 .gitignore
 tsconfig.json
+tsconfig.tests.json
 package-lock.json
 *.vsix
+**/*.map
 node_modules/**
 build-ext/**
 **/__pycache__/**
@@ -14,5 +18,4 @@ build-ext/**
 .omo/**
 .pytest_cache/**
 .vscodeignore
-docs/superpowers/specs/evidence/**
 *.tgz

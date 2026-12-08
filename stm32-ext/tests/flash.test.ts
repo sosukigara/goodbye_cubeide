@@ -1,5 +1,5 @@
 // todo4: dry-run unit tests — generated command must match
-// `-c port=SWD -w <.elf> -v -rst` shape; confirm/progress/verify wired.
+// `-c port=SWD mode=UR -w <.elf> -v -rst` shape; confirm/progress/verify wired.
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { stubCliOnPath } from "./helpers/stub-cli.js";
 import {
@@ -10,26 +10,39 @@ import {
   isProbeNotFound,
   runFlash,
 } from "../src/flash/backend.js";
+import { spawnCli } from "../src/flash/spawn.js";
 import { renderSidebar, SIDEBAR_PANEL_DEFAULT_STATE } from "../src/panels/sidebar.js";
 
 const ELF = "build-ext/firmware.elf";
 
 describe("flash command shape (dry-run)", () => {
-  it("defaults produce `-c port=SWD -w <elf> -v -rst`", () => {
+  it("defaults produce `-c port=SWD mode=UR -w <elf> -v -rst`", () => {
     const cmd = buildFlashCommand(DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: true });
-    expect(cmd).toMatch(/-c port=SWD -w \S+\.elf -v -rst/);
-    expect(cmd).toBe(`STM32_Programmer_CLI -c port=SWD -w ${ELF} -v -rst`);
+    expect(cmd).toMatch(/-c port=SWD mode=UR -w \S+\.elf -v -rst/);
+    expect(cmd).toBe(`STM32_Programmer_CLI -c port=SWD mode=UR -w ${ELF} -v -rst`);
   });
 
-  it("argv order is exactly -c/port/-w/elf/-v/-rst", () => {
+  it("maps resetMode onto CubeProgrammer flags and omits -rst on none", () => {
     expect(buildFlashArgs(DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: true })).toEqual([
-      "-c",
-      "port=SWD",
-      "-w",
-      ELF,
-      "-v",
-      "-rst",
+      "-c", "port=SWD", "mode=UR", "-w", ELF, "-v", "-rst",
     ]);
+    expect(buildFlashArgs({ ...DEFAULT_FLASH_SETTINGS, resetMode: "hardware-reset" }, { elfPath: ELF, confirmed: true })).toEqual([
+      "-c", "port=SWD", "reset=HWrst", "-w", ELF, "-v", "-rst",
+    ]);
+    expect(buildFlashArgs({ ...DEFAULT_FLASH_SETTINGS, resetMode: "software-reset" }, { elfPath: ELF, confirmed: true })).toEqual([
+      "-c", "port=SWD", "reset=SWrst", "-w", ELF, "-v", "-rst",
+    ]);
+    expect(buildFlashArgs({ ...DEFAULT_FLASH_SETTINGS, resetMode: "core-reset" }, { elfPath: ELF, confirmed: true })).toEqual([
+      "-c", "port=SWD", "reset=CRst", "-w", ELF, "-v", "-rst",
+    ]);
+    expect(buildFlashArgs({ ...DEFAULT_FLASH_SETTINGS, resetMode: "none" }, { elfPath: ELF, confirmed: true })).toEqual([
+      "-c", "port=SWD", "-w", ELF, "-v",
+    ]);
+  });
+
+  it("quotes ELF paths with spaces regardless of arg position", () => {
+    const cmd = buildFlashCommand(DEFAULT_FLASH_SETTINGS, { elfPath: "my dir/fw.elf", confirmed: true });
+    expect(cmd).toContain('"my dir/fw.elf"');
   });
 
   it("verify is mandatory even when verify:false requested", () => {
@@ -50,7 +63,7 @@ describe("flash command shape (dry-run)", () => {
     );
     expect(res.ok).toBe(true);
     expect(res.dryRun).toBe(true);
-    expect(res.command).toMatch(/-c port=SWD -w \S+ -v -rst/);
+    expect(res.command).toMatch(/-c port=SWD mode=UR -w \S+ -v -rst/);
   });
 });
 
@@ -69,6 +82,15 @@ describe("flash safety rails", () => {
     const res = await runFlash(DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: false });
     expect(res.ok).toBe(false);
     expect(res.message).toMatch(/confirmation/i);
+  });
+
+  it("J-LINK probe is refused for CubeProgrammer CLI", async () => {
+    const res = await runFlash(
+      { ...DEFAULT_FLASH_SETTINGS, probe: "J-LINK" },
+      { elfPath: ELF, confirmed: true },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/J-LINK/i);
   });
 
   it("non-elf path is refused", async () => {
@@ -92,7 +114,7 @@ describe("flash safety rails", () => {
     expect(res.message).toMatch(/再試行|retry/i);
   });
 
-  it("missing CLI spawn failure points at install guidance", async () => {
+  it("missing CLI spawn failure (ENOENT) points at install guidance", async () => {
     const res = await runFlash(
       DEFAULT_FLASH_SETTINGS,
       { elfPath: ELF, confirmed: true },
@@ -102,6 +124,29 @@ describe("flash safety rails", () => {
     );
     expect(res.ok).toBe(false);
     expect(res.message).toContain(CLI_INSTALL_GUIDE.split("\n")[0] as string);
+  });
+
+  it("non-ENOENT spawn failure (EACCES) does not show not-found install guide", async () => {
+    const res = await runFlash(
+      DEFAULT_FLASH_SETTINGS,
+      { elfPath: ELF, confirmed: true },
+      async () => {
+        const err = new Error("spawn EACCES") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("EACCES");
+    expect(res.message).not.toContain(CLI_INSTALL_GUIDE.split("\n")[0] as string);
+  });
+
+  it("spawnCli respects pre-aborted AbortSignal without spawning", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const res = await spawnCli("nonexistent-binary-xyz", [], 1000, ac.signal);
+    expect(res.aborted).toBe(true);
+    expect(res.exitCode).toBe(1);
   });
 });
 
@@ -114,12 +159,11 @@ describe("flash wiring through the sidebar", () => {
 
   it("flash command carries the interface setting verbatim", () => {
     const cmd = buildFlashCommand(
-      // Legacy "normal" is now "software-reset": a standard post-flash reset
-      // (connect-under-reset is already the default and means halting under reset).
-      { ...DEFAULT_FLASH_SETTINGS, probe: "J-LINK", iface: "JTAG", resetMode: "software-reset" },
+      { ...DEFAULT_FLASH_SETTINGS, probe: "ST-LINK", iface: "JTAG", resetMode: "software-reset" },
       { elfPath: ELF, confirmed: true },
     );
     expect(cmd).toContain("port=JTAG");
+    expect(cmd).toContain("reset=SWrst");
     expect(cmd).toMatch(/-v -rst$/);
   });
 });

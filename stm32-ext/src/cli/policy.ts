@@ -8,7 +8,7 @@
 // Pure and vscode-free: every side effect (prompt, stderr, file append) is
 // injected, so unit tests drive every branch without a TTY or filesystem.
 
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -43,13 +43,28 @@ function setAuditCache(file: string, entry: AuditStatCache): void {
   auditCache.set(file, entry);
 }
 
-/** Directory the CLI may write to. Nothing outside it is ever touched. */
-export function defaultAuditDir(): string {
-  return join(homedir(), ".local", "state", "stm32-cli");
+/** Strip CR/LF and ASCII control characters so audit records stay strictly single-line. */
+export function sanitizeAuditLine(text: string): string {
+  return text.replace(/[\r\n\x00-\x1f\x7f]+/g, " ");
 }
 
-export function defaultAuditFile(): string {
-  return join(defaultAuditDir(), "audit.log");
+/** Directory the CLI may write to. Respects XDG_STATE_HOME when set and non-blank. */
+export function defaultAuditDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const xdg = env["XDG_STATE_HOME"];
+  if (xdg !== undefined && xdg.trim() !== "") {
+    return join(xdg, "stm32-cli");
+  }
+  return join(home, ".local", "state", "stm32-cli");
+}
+
+export function defaultAuditFile(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  return join(defaultAuditDir(env, home), "audit.log");
 }
 
 /** Parse a `0x...` address for the extent base; undefined when unparseable. */
@@ -90,13 +105,9 @@ export function buildWriteInput(
  * Exported so tests can point it at a temp dir instead of the real log.
  */
 export function appendAuditToFile(line: string, file: string): void {
-  const entryBuf = Buffer.from(line + "\n", "utf8");
-  let addedLines = 0;
-  for (let i = 0; i < entryBuf.length; i++) {
-    if (entryBuf[i] === 0x0a) {
-      addedLines++;
-    }
-  }
+  const cleanLine = sanitizeAuditLine(line);
+  const entryBuf = Buffer.from(cleanLine + "\n", "utf8");
+  const addedLines = 1;
 
   let beforeStat: ReturnType<typeof statSync> | undefined;
   try {
@@ -150,7 +161,9 @@ export function appendAuditToFile(line: string, file: string): void {
     }
   }
   if (trimStart >= 0) {
-    writeFileSync(file, buf.subarray(trimStart));
+    const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpFile, buf.subarray(trimStart));
+    renameSync(tmpFile, file);
     const after = statSync(file);
     setAuditCache(file, { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs, lines: MAX_AUDIT_LINES });
   } else {
@@ -243,7 +256,11 @@ export async function gateWrite(
   }
 
   const { req, extent } = buildWriteInput(name, addressHex, size, rawValueText, confirmed);
-  const verdict = decideWrite(req, extent, stamp);
+  const rawVerdict = decideWrite(req, extent, stamp);
+  const safeAudit = sanitizeAuditLine(rawVerdict.audit);
+  const verdict: WriteVerdict = rawVerdict.ok
+    ? { ok: true, warning: rawVerdict.warning, audit: safeAudit }
+    : { ok: false, reason: rawVerdict.reason, audit: safeAudit };
 
   // Motor warning even on the --yes path: a flag must not silence physics.
   if (isMotorDrivePath(name)) {

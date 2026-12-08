@@ -284,10 +284,8 @@ def test_leaves_sharing_words_are_served_by_one_block_and_each_gets_its_own_byte
     # covers, so it is served from the block as well.
     assert values_of(fake, "w.unaligned") == ["0x0000beef"] * 2
 
-    assert probe.blocks == 2  # one per tick for the whole group, not one per leaf
-    # Only the members that span more than one word are re-read for the tear
-    # guard; the rest arrive whole in a single covering word.
-    assert probe.calls[:1] == [BASE + 12]
+    assert probe.blocks == 4  # 1 primary block + 1 coalesced tear-guard re-read block per tick
+    assert probe.calls == []  # zero individual read32 calls when coalesced
 
 
 def test_a_failed_block_read_falls_back_to_individual_reads_and_keeps_polling():
@@ -702,3 +700,145 @@ def test_a_present_probe_still_takes_the_session_path(monkeypatch, tmp_path):
         {"name": "sys.loop_hz", "address": f"0x{BASE:08x}", "size": 4}])
     with pytest.raises(RuntimeError, match="reached the session path"):
         live_poll.PyocdProbe(target_override="stm32g474retx")
+
+
+# ------------------------------------------------------- audit fix regressions
+
+def test_wide_struct_coalesces_tear_guard_rereads_into_second_block():
+    """10 contiguous 8-byte doubles take 2 block reads/tick and 0 read32 calls."""
+    mem = memory(*[(BASE + i * 8, i + 1, 8) for i in range(10)])
+    entries = watch(*[(f"s.d{i}", BASE + i * 8, 8) for i in range(10)])
+    probe = ByteProbe(mem)
+    tracker, guard, fake = run(probe, entries, ticks=2)
+    assert tracker.expected == 2
+    assert guard.double_reads == 20
+    assert guard.tears == 0
+    assert probe.blocks == 4  # 1 primary + 1 tear-guard re-read per tick
+    assert probe.calls == []  # zero per-leaf read32 calls
+    assert values_of(fake, "s.d0") == ["0x0000000000000001"] * 2
+    assert values_of(fake, "s.d9") == ["0x000000000000000a"] * 2
+
+
+def test_max_member_size_allows_up_to_64_bytes():
+    assert live_poll.MAX_MEMBER_SIZE == 64
+    got, skipped = live_poll.normalize_watch([
+        {"name": "s.label", "address": f"0x{BASE:08x}", "size": 32},
+        {"name": "s.buf64", "address": f"0x{BASE + 32:08x}", "size": 64},
+        {"name": "s.too_big", "address": f"0x{BASE + 96:08x}", "size": 65},
+    ])
+    assert [w["name"] for w in got] == ["s.label", "s.buf64"]
+    assert [n for n, _ in skipped] == ["s.too_big"]
+
+
+def test_stop_event_terminates_poll_loop_cleanly():
+    import threading
+    stop_event = threading.Event()
+    clock = FakeClock()
+    fake = FakeFile()
+    ticks_seen = [0]
+
+    def sleeper(dt):
+        ticks_seen[0] += 1
+        if ticks_seen[0] >= 2:
+            stop_event.set()
+        clock.sleep(dt)
+
+    entries = watch(("a.x", BASE, 4))
+    tracker, _ = live_poll.poll_loop(
+        ByteProbe(memory((BASE, 7, 4))), entries, "x.csv",
+        hz=10, seconds=100, clock=clock, sleeper=sleeper,
+        open_stream=lambda *a, **k: fake, stop_event=stop_event)
+    assert tracker.expected == 2
+    assert fake.closed is True
+
+
+def test_pll_windup_clamped_after_os_stall():
+    """After an OS stall pushing now > next_tick, the loop sleeps normally on the next tick."""
+    t = [0.0]
+    sleeps = []
+    tick_no = [0]
+
+    def clock():
+        return t[0]
+
+    def sleeper(dt):
+        sleeps.append(dt)
+        tick_no[0] += 1
+        # Simulate a 0.5s OS stall after tick 1's sleep
+        t[0] += dt + (0.5 if tick_no[0] == 1 else 0.0)
+
+    entries = watch(("a.x", BASE, 4))
+    fake = FakeFile()
+    live_poll.poll_loop(
+        ByteProbe(), entries, "x.csv", hz=10, seconds=0.95,
+        clock=clock, sleeper=sleeper, open_stream=lambda *a, **k: fake)
+    # After the 0.5s stall, tick 2 had wait <= 0 (no sleep), then tick 3 resumed sleeping ~0.1s
+    assert any(abs(s - 0.1) < 1e-6 for s in sleeps[1:])
+
+
+def test_atomic_rename_rotation_creates_prev_csv(tmp_path, monkeypatch):
+    monkeypatch.setattr(live_poll, "csv_rotation_limit", lambda _hz, _n: 2)
+    out = tmp_path / "live.csv"
+    prev = tmp_path / "live.prev.csv"
+    clock = FakeClock()
+    entries = watch(("a.x", BASE, 4))
+    live_poll.poll_loop(
+        ByteProbe(memory((BASE, 0x42, 4))), entries, str(out),
+        hz=10, seconds=0.35, clock=clock, sleeper=clock.sleep)
+    assert prev.exists()
+    assert out.exists()
+    assert prev.read_text(encoding="utf-8").splitlines()[0] == "timestamp,address,name,value"
+    assert out.read_text(encoding="utf-8").splitlines()[0] == "timestamp,address,name,value"
+
+
+def test_bounded_reconnect_appends_csv_and_drains_disconnected_writes(tmp_path, monkeypatch, capsys):
+    res = write_resolution(tmp_path, [{"name": "sys.loop_hz", "address": f"0x{BASE:08x}", "size": 4}])
+    out = tmp_path / "live.csv"
+    connects = [0]
+
+    class FlakyProbe(ByteProbe):
+        def __init__(self, fail_on_read):
+            super().__init__(memory((BASE, 0x1234, 4)))
+            self.fail_on_read = fail_on_read
+            self.n = 0
+
+        def read32(self, addr):
+            self.n += 1
+            if self.fail_on_read and self.n >= 2:
+                raise OSError("SWD glitch")
+            return super().read32(addr)
+
+    def factory(*_a, **_kw):
+        connects[0] += 1
+        return FlakyProbe(fail_on_read=(connects[0] == 1))
+
+    monkeypatch.setattr(live_poll, "PyocdProbe", factory)
+    monkeypatch.setattr(live_poll, "ATTACH_BACKOFF_S", 0.0)
+    code = live_poll.main(["--resolution", res, "--out", str(out),
+                           "--hz", "50", "--seconds", "0.06"])
+    assert code == live_poll.EXIT_OK
+    assert connects[0] == 2
+    lines = out.read_text(encoding="utf-8").splitlines()
+    # Appended cleanly: only ONE header line at top, followed by samples from both connections.
+    assert lines.count("timestamp,address,name,value") == 1
+    assert len(lines) >= 3
+
+
+def test_extra_watch_is_deduplicated_against_resolution(tmp_path):
+    res = write_resolution(tmp_path, [{"name": "sys.loop_hz", "address": f"0x{BASE:08x}", "size": 4}])
+    out = tmp_path / "live.csv"
+    code = live_poll.main(["--resolution", res, "--out", str(out), "--mock",
+                           "--hz", "20", "--seconds", "0.06",
+                           "--extra", f"sys.loop_hz=0x{BASE:08x}:4"])
+    assert code == live_poll.EXIT_OK
+    rows = out.read_text(encoding="utf-8").splitlines()[1:]
+    # Duplicate extra was skipped: timestamps should not repeat for the same symbol in one tick.
+    stamps = [r.split(",")[0] for r in rows]
+    assert len(stamps) == len(set(stamps))
+
+
+def test_name_with_double_quote_is_skipped():
+    got, skipped = live_poll.normalize_watch(
+        [{"name": 'bad"quote', "address": f"0x{BASE:08x}", "size": 4}])
+    assert got == []
+    assert "quote" in skipped[0][1]

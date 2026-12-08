@@ -60,7 +60,7 @@ function makeEl(tag: string, rect?: { width: number; height: number }): StubEl {
       return this._text + this.children.map((c) => c.textContent).join("");
     },
     set textContent(v: string) {
-      if (this.className === "v" || this.className === "u") {
+      if (this.className === "v" || this.className === "v curr" || this.className === "u") {
         valueWrites += 1;
       }
       this._text = String(v);
@@ -122,24 +122,33 @@ let current: { x: number; y: number }[] = [];
 let pointCount = 0;
 let recordPoints = true;
 /** Axis / enum text drawn in the current frame, in call order, with its paint. */
-const texts: { t: string; x: number; y: number; fill: string; font: string }[] = [];
+const texts: { t: string; x: number; y: number; fill: string; font: string; align: string }[] = [];
+const arcs: { x: number; y: number; r: number; fill: string }[] = [];
+let clipCalls = 0;
 
 const ctxStub = {
   strokeStyle: "",
   fillStyle: "",
   lineWidth: 1,
+  lineJoin: "",
+  lineCap: "",
+  globalAlpha: 1,
   font: "",
-  textAlign: "",
+  textAlign: "start",
   textBaseline: "",
   setTransform: (): void => undefined,
+  setLineDash: (): void => undefined,
   save: (): void => undefined,
   restore: (): void => undefined,
-  clip: (): void => undefined,
+  clip: (): void => { clipCalls += 1; },
   clearRect: (): void => {
     recorded.length = 0;
     texts.length = 0;
+    arcs.length = 0;
+    clipCalls = 0;
   },
   fillRect: (): void => undefined,
+  strokeRect: (): void => undefined,
   fillText(t: string, x: number, y: number): void {
     texts.push({
       t: String(t),
@@ -147,8 +156,13 @@ const ctxStub = {
       y,
       fill: String(ctxStub.fillStyle),
       font: String(ctxStub.font),
+      align: String(ctxStub.textAlign),
     });
   },
+  arc(x: number, y: number, r: number): void {
+    arcs.push({ x, y, r, fill: String(ctxStub.fillStyle) });
+  },
+  fill: (): void => undefined,
   rect: (): void => undefined,
   closePath: (): void => undefined,
   beginPath: (): void => {
@@ -182,12 +196,16 @@ interface Panel {
   record(on: boolean): void;
   byId(testid: string): StubEl;
   runFrames(): number;
-  seriesRows(): { name: string; cells: string[] }[];
+  seriesRows(): { name: string; cells: string[]; title: string; cellTitles: string[] }[];
   legendNames(): string[];
   resize(): void;
   canvas: StubEl;
-  /** MIN/MAX/LAST/UNIT cell writes since boot: the readout DOM cost. */
+  /** MIN/MAX/AVG/Δ/CURR/UNIT cell writes since boot: the readout DOM cost. */
   writes(): number;
+  fireKey(ev: Record<string, unknown>): void;
+  setHidden(hidden: boolean): void;
+  setTheme(bodyClass: string, themeColor?: string): void;
+  body: StubEl;
 }
 
 /**
@@ -253,7 +271,7 @@ function fakeClock(): FakeClockImpl {
 }
 
 function scriptOf(html: string): string {
-  const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+  const m = /<script[^>]*>([\s\S]*?)<\/script>/.exec(html);
   if (m === null) {
     throw new Error("graph panel html has no inline script");
   }
@@ -269,9 +287,10 @@ function boot(
   current = [];
   recordPoints = true;
   valueWrites = 0;
+  let activeThemeColor = themeColor;
   const html = graphPanelHtml(selected);
   const byId = new Map<string, StubEl>();
-  const markup = html.replace(/<script>[\s\S]*?<\/script>/g, "");
+  const markup = html.replace(/<script[^>]*>[\s\S]*?<\/script>/g, "");
   const re = /<(\w+)[^>]*?data-testid="([^"]+)"[^>]*>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(markup)) !== null) {
@@ -279,9 +298,9 @@ function boot(
   }
   for (const id of [
     "graph-canvas", "graph-var-picker", "graph-add", "graph-remove",
-    "graph-download-csv", "graph-selected", "graph-readout",
-    "graph-window", "graph-error", "graph-note", "graph-y-unit",
-    "graph-status", "graph-wrap",
+    "graph-clear-buffer", "graph-download-csv", "graph-selected",
+    "graph-readout", "graph-readout-body", "graph-window", "graph-error",
+    "graph-note", "graph-y-unit", "graph-status", "graph-wrap",
   ]) {
     if (!byId.has(id)) {
       throw new Error(`graph panel html is missing data-testid="${id}"`);
@@ -299,21 +318,37 @@ function boot(
   const posted: { kind: string; name?: string; query?: string; names?: string[] }[] = [];
   const frameQueue: (() => void)[] = [];
   const winHandlers: Record<string, ((ev: unknown) => void)[]> = {};
+  const docHandlers: Record<string, ((ev: unknown) => void)[]> = {};
   let observed: (() => void) | null = null;
+  let mutationCb: (() => void) | null = null;
+  const bodyEl = makeEl("body");
 
   const document = {
-    body: makeEl("body"),
+    body: bodyEl,
+    hidden: false,
     createElement: (t: string): StubEl => makeEl(t),
     querySelector(sel: string): StubEl | null {
       const hit = /^\[data-testid="(.+)"\]$/.exec(sel);
       return hit === null ? null : byId.get(hit[1] ?? "") ?? null;
     },
     querySelectorAll: (): StubEl[] => [],
+    addEventListener(t: string, f: (ev: unknown) => void): void {
+      (docHandlers[t] ??= []).push(f);
+    },
   };
 
   class RO {
     constructor(cb: () => void) {
       observed = cb;
+    }
+    observe(): void {
+      /* the panel only needs the callback */
+    }
+  }
+
+  class MO {
+    constructor(cb: () => void) {
+      mutationCb = cb;
     }
     observe(): void {
       /* the panel only needs the callback */
@@ -328,6 +363,7 @@ function boot(
     // a webview global, not an ECMAScript built-in, so the vm must supply it
     TextDecoder,
     ResizeObserver: RO,
+    MutationObserver: MO,
     requestAnimationFrame: (cb: () => void): number => frameQueue.push(cb),
     cancelAnimationFrame: (): void => undefined,
     console,
@@ -339,8 +375,8 @@ function boot(
       : {
         getComputedStyle: () => ({
           getPropertyValue: (name: string): string =>
-            (name === "--axis-text" ? themeColor : ""),
-          color: themeColor,
+            (name === "--axis-text" ? (activeThemeColor ?? "") : ""),
+          color: activeThemeColor ?? "",
         }),
       }),
   };
@@ -362,6 +398,7 @@ function boot(
 
   return {
     posted,
+    body: bodyEl,
     flush(frames = 1): void {
       for (let i = 0; i < frames; i += 1) {
         const cb = frameQueue.shift();
@@ -384,11 +421,13 @@ function boot(
       recordPoints = on;
     },
     traces: (): Path[] => recorded.filter((t) => GRAPH_SERIES_COLORS.includes(t.color)),
-    seriesRows: () => byId.get("graph-readout")!.children
+    seriesRows: () => byId.get("graph-readout-body")!.children
       .filter((c) => c.dataset["gen"] === "1")
       .map((c) => ({
         name: c.dataset["name"] ?? "",
         cells: c.children.map((td) => td.textContent),
+        title: c.title,
+        cellTitles: c.children.map((td) => td.title),
       })),
     legendNames: () => byId.get("graph-selected")!.children.map((li) => li.dataset["name"] ?? ""),
     resize(): void {
@@ -397,6 +436,26 @@ function boot(
       }
       if (observed !== null) {
         observed();
+      }
+    },
+    fireKey(ev: Record<string, unknown>): void {
+      for (const f of winHandlers["keydown"] ?? []) {
+        f(ev);
+      }
+    },
+    setHidden(hidden: boolean): void {
+      document.hidden = hidden;
+      for (const f of docHandlers["visibilitychange"] ?? []) {
+        f({});
+      }
+    },
+    setTheme(bodyClass: string, nextColor?: string): void {
+      bodyEl.className = bodyClass;
+      if (nextColor !== undefined) {
+        activeThemeColor = nextColor;
+      }
+      if (mutationCb !== null) {
+        mutationCb();
       }
     },
     canvas: byId.get("graph-canvas") as StubEl,
@@ -670,7 +729,7 @@ describe("graph panel 100Hz readout cadence", () => {
     const clock = fakeClock();
     const p = boot(["sys.loop_hz"], clock);
     p.post(types(indexOf("sys.loop_hz")));
-    expect(p.seriesRows()[0]?.cells).toEqual(["sys.loop_hz", "-", "-", "-", "Hz"]);
+    expect(p.seriesRows()[0]?.cells).toEqual(["loop_hz", "-", "-", "-", "-", "-", "Hz"]);
 
     p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 3751, 0)] });
     expect(clock.scheduled).toEqual([10]);
@@ -679,16 +738,16 @@ describe("graph panel 100Hz readout cadence", () => {
     const before = p.writes();
     clock.advance(9);
     expect(p.writes()).toBe(before);
-    expect(p.seriesRows()[0]?.cells[3]).toBe("-");
+    expect(p.seriesRows()[0]?.cells[1]).toBe("-");
     clock.advance(1);
-    expect(p.seriesRows()[0]?.cells).toEqual(["sys.loop_hz", "3751", "3751", "3751", "Hz"]);
+    expect(p.seriesRows()[0]?.cells).toEqual(["loop_hz", "3751", "3751", "3751", "3751", "0", "Hz"]);
     expect(p.writes()).toBeGreaterThan(before);
 
     // The next poll period behaves the same way.
     p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 3752, 10)] });
     expect(clock.scheduled).toEqual([10, 10]);
     clock.advance(10);
-    expect(p.seriesRows()[0]?.cells[3]).toBe("3752");
+    expect(p.seriesRows()[0]?.cells[1]).toBe("3752");
     expect(clock.pending()).toBe(0);
   });
 
@@ -704,13 +763,12 @@ describe("graph panel 100Hz readout cadence", () => {
     expect(clock.scheduled).toEqual([10]);
     expect(clock.pending()).toBe(1);
     clock.advance(10);
-    expect(p.seriesRows().find((r) => r.name === "sys.loop_hz")?.cells[3]).toBe("3752");
-    expect(p.seriesRows().find((r) => r.name === "nav.error")?.cells[3]).toBe("42");
+    expect(p.seriesRows().find((r) => r.name === "sys.loop_hz")?.cells[1]).toBe("3752");
+    expect(p.seriesRows().find((r) => r.name === "nav.error")?.cells[1]).toBe("42");
   });
 
-  it("repaints four cells per series per update, 400/s at 100Hz for one series", () => {
-    // The cost that made the table "too slow": MIN/MAX/LAST/UNIT per series,
-    // once per poll period. 1 series = 400 writes/s, 8 series = 3,200.
+  it("repaints six cells per series per update, 600/s at 100Hz for one series", () => {
+    // CURR/MIN/MAX/AVG/Δ/UNIT per series, once per poll period.
     const clock = fakeClock();
     const names = ["sys.loop_hz", "sys.heap_used", "sys.stack_used", "drive.speed"];
     const p = boot(names, clock);
@@ -720,8 +778,8 @@ describe("graph panel 100Hz readout cadence", () => {
       p.post({ kind: "live-sample", samples: names.map((n) => sample(n, i, i * 10)) });
       clock.advance(10);
     }
-    // One second of 100Hz updates: 100 readouts x 4 cells x 4 series.
-    expect(p.writes() - base).toBe(100 * 4 * names.length);
+    // One second of 100Hz updates: 100 readouts x 6 cells x 4 series.
+    expect(p.writes() - base).toBe(100 * 6 * names.length);
   });
 });
 
@@ -802,8 +860,10 @@ describe("graph panel y mapping", () => {
     p.flush();
 
     const row = p.seriesRows().find((r) => r.name === "sys.loop_hz");
-    expect(row?.cells[1]).toBe("0");
-    expect(row?.cells[2]).toBe("100");
+    expect(row?.cells[2]).toBe("0");
+    expect(row?.cells[3]).toBe("100");
+    expect(row?.cells[4]).toBe("50");
+    expect(row?.cells[5]).toBe("100");
 
     const trace = p.paths().find((t) => t.color === GRAPH_SERIES_COLORS[0]);
     expect(trace).toBeDefined();
@@ -841,8 +901,8 @@ describe("graph panel type awareness", () => {
     }
     p.flush();
     const row = p.seriesRows().find((r) => r.name === "debug.loop_hz.f32");
-    expect(row?.cells[1]).toBe("1.50000");
-    expect(row?.cells[2]).toBe("3.00000");
+    expect(row?.cells[1]).toBe("3.00000");
+    expect(row?.cells[2]).toBe("1.50000");
     expect(row?.cells[3]).toBe("3.00000");
     // The old num() would have plotted 1069547520 .. 1077936128.
     const trace = p.traces()[0];
@@ -860,10 +920,10 @@ describe("graph panel type awareness", () => {
     // not plotted as 1065353216 either
     expect(p.traces().length).toBe(0);
     const row = p.seriesRows().find((r) => r.name === "debug.loop_hz.f32");
-    expect(row?.cells[1]).toBe("-");
+    expect(row?.cells[1]).toBe("0x3f800000 型不明");
     expect(row?.cells[2]).toBe("-");
-    expect(row?.cells[3]).toBe("0x3f800000 型不明");
-    expect(row?.cells[4]).toBe("型不明");
+    expect(row?.cells[3]).toBe("-");
+    expect(row?.cells[6]).toBe("型不明");
   });
 
   it("extracts a bitfield with BigInt shifts", () => {
@@ -882,11 +942,11 @@ describe("graph panel type awareness", () => {
 
     const wide = p.seriesRows().find((r) => r.name === "ctrl.wide");
     expect(wide?.cells[1]).toBe("880468295680");
-    expect(wide?.cells[3]).toBe("880468295680");
-    expect(wide?.cells[4]).toBe("bit");
+    expect(wide?.cells[2]).toBe("880468295680");
+    expect(wide?.cells[6]).toBe("bit");
     const nib = p.seriesRows().find((r) => r.name === "ctrl.nib");
     expect(nib?.cells[1]).toBe("1");
-    expect(nib?.cells[3]).toBe("1");
+    expect(nib?.cells[2]).toBe("1");
     expect(p.traces().length).toBe(2);
   });
 
@@ -899,7 +959,7 @@ describe("graph panel type awareness", () => {
     p.flush();
     // 0b1011 masked to 3 bits = 0b011 = 3, not 11
     const row = p.seriesRows().find((r) => r.name === "ctrl.flags");
-    expect(row?.cells[3]).toBe("3");
+    expect(row?.cells[1]).toBe("3");
   });
 
   it("decodes a signed scalar as negative, not as 4294967295", () => {
@@ -913,7 +973,7 @@ describe("graph panel type awareness", () => {
     p.flush();
     const row = p.seriesRows().find((r) => r.name === "nav.error");
     expect(row?.cells[1]).toBe("-1");
-    expect(row?.cells[3]).toBe("-1");
+    expect(row?.cells[2]).toBe("-1");
   });
 
   it("keeps a string series off the numeric axis and reads it as text", () => {
@@ -930,9 +990,9 @@ describe("graph panel type awareness", () => {
     p.flush();
     expect(p.traces().length).toBe(0);
     const row = p.seriesRows().find((r) => r.name === "comm.tag");
-    expect(row?.cells[1]).toBe("-");
-    expect(row?.cells[3]).toBe("RUN");
-    expect(row?.cells[4]).toBe("string");
+    expect(row?.cells[1]).toBe("RUN");
+    expect(row?.cells[2]).toBe("-");
+    expect(row?.cells[6]).toBe("string");
   });
 
   it("draws an enum as a named step line below the numeric plot", () => {
@@ -965,8 +1025,8 @@ describe("graph panel type awareness", () => {
     p.flush();
 
     const row = p.seriesRows().find((r) => r.name === "drive.drive_mode");
-    expect(row?.cells[3]).toBe("MODE_FOLLOW");
-    expect(row?.cells[4]).toBe("enum");
+    expect(row?.cells[1]).toBe("MODE_FOLLOW");
+    expect(row?.cells[6]).toBe("enum");
 
     const num = p.paths().find((t) => t.color === GRAPH_SERIES_COLORS[1]);
     const lane = p.paths().find((t) => t.color === GRAPH_SERIES_COLORS[0]);
@@ -1008,12 +1068,12 @@ describe("graph panel type awareness", () => {
     p.post({ kind: "live-sample", samples: [sample("drive.mode", 255, 0, 1)] });
     p.flush();
     const row = p.seriesRows().find((r) => r.name === "drive.mode");
-    expect(row?.cells[3]).toBe("MODE_STOP");
+    expect(row?.cells[1]).toBe("MODE_STOP");
     // An unnamed negative value is signed, not 254.
     p.post({ kind: "live-sample", samples: [sample("drive.mode", 254, 10, 1)] });
     p.flush();
     const next = p.seriesRows().find((r) => r.name === "drive.mode");
-    expect(next?.cells[3]).toBe("-2 (unknown)");
+    expect(next?.cells[1]).toBe("-2 (unknown)");
   });
 });
 
@@ -1259,3 +1319,181 @@ describe("the graph ignores names it does not plot", () => {
   });
 });
 
+
+describe("graph panel audit fixes & oscilloscope UX", () => {
+  it("emits a nonce-based CSP, safe seed replacement for $-symbols, and validates CSS colors", () => {
+    const html = graphPanelHtml(["foo$'bar", "baz$&qux"], "testNonce123");
+    expect(html).toContain(
+      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-testNonce123';">`,
+    );
+    expect(html).toContain('<script nonce="testNonce123">');
+    // Seed with $' / $& must not corrupt the inline script via String.prototype.replace
+    expect(() => new Script(scriptOf(html))).not.toThrow();
+
+    // Auto-generated nonce when omitted
+    const autoHtml = graphPanelHtml([]);
+    const m = /script-src 'nonce-([A-Za-z0-9+/=_-]+)'/.exec(autoHtml);
+    expect(m?.[1]?.length).toBeGreaterThanOrEqual(16);
+    expect(autoHtml).toContain(`<script nonce="${m?.[1]}">`);
+
+    // Rejects invalid/injected CSS color strings
+    const p = boot(["sys.loop_hz"]);
+    p.post({
+      kind: "graph-series",
+      series: [{ name: "sys.loop_hz", color: "red; background-image: url(evil)", visible: true }],
+    });
+    p.flush();
+    const sw = p.byId("graph-selected").children[0]?.children[0];
+    expect(sw?.style["background"]).toBe(GRAPH_SERIES_COLORS[0]);
+  });
+
+  it("guards NaN and +-Infinity hex floats without poisoning stats or Y-axis", () => {
+    const p = boot(["ctrl.val"]);
+    p.post(types({ "ctrl.val": LEAF({ kind: "float", type: "float", size: 4 }) }));
+    // 0x7fc00000 = NaN, 0x7f800000 = +Inf, 0xff800000 = -Inf, 0x40000000 = 2.0f, 0x40800000 = 4.0f
+    p.post({
+      kind: "live-sample",
+      samples: [
+        sample("ctrl.val", 0x7fc00000, 0),
+        sample("ctrl.val", 0x7f800000, 10),
+        sample("ctrl.val", 0xff800000, 20),
+        sample("ctrl.val", 0x40000000, 30),
+        sample("ctrl.val", 0x40800000, 40),
+      ],
+    });
+    p.flush();
+    const row = p.seriesRows().find((r) => r.name === "ctrl.val");
+    expect(row?.cells[1]).toBe("4.00000"); // CURR
+    expect(row?.cells[2]).toBe("2.00000"); // MIN
+    expect(row?.cells[3]).toBe("4.00000"); // MAX
+    expect(row?.cells[4]).toBe("3.00000"); // AVG
+    expect(row?.cells[5]).toBe("2.00000"); // Δ
+    expect(p.traces().length).toBe(1);
+    expect(p.traces()[0]?.n).toBe(2);
+  });
+
+  it("right-aligns Y-axis tick labels before fillText", () => {
+    const p = boot(["sys.loop_hz"]);
+    p.post(types(indexOf("sys.loop_hz")));
+    p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 10, 0), sample("sys.loop_hz", 50, 10)] });
+    p.flush();
+    const yTicks = texts.filter((c) => /^-?[\d.]+$/.test(c.t));
+    expect(yTicks.length).toBeGreaterThan(2);
+    for (const tick of yTicks) {
+      expect(tick.align).toBe("right");
+    }
+  });
+
+  it("reacts to VS Code theme class changes via MutationObserver and uses light palette", () => {
+    const p = boot(["sys.loop_hz"], undefined, "rgb(204, 204, 204)");
+    p.post(types(indexOf("sys.loop_hz")));
+    p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 10, 0), sample("sys.loop_hz", 20, 10)] });
+    p.flush();
+    const darkColor = p.byId("graph-selected").children[0]?.children[0]?.style["background"];
+    expect(darkColor).toBe(GRAPH_SERIES_COLORS[0]);
+
+    p.setTheme("vscode-light", "rgb(30, 30, 30)");
+    p.flush();
+    const lightColor = p.byId("graph-selected").children[0]?.children[0]?.style["background"];
+    expect(lightColor).not.toBe(darkColor);
+    const yTicks = texts.filter((c) => /^-?[\d.]+$/.test(c.t));
+    expect(yTicks[0]?.fill).toBe("rgb(30, 30, 30)");
+  });
+
+  it("skips redraws and readout timers when document.hidden is true, resuming on visibilitychange", () => {
+    const clock = fakeClock();
+    const p = boot(["sys.loop_hz"], clock);
+    p.post(types(indexOf("sys.loop_hz")));
+    p.flush();
+
+    p.setHidden(true);
+    const writesBefore = p.writes();
+    p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 123, 10)] });
+    expect(clock.pending()).toBe(0);
+    expect(p.runFrames()).toBe(0);
+    expect(p.writes()).toBe(writesBefore);
+
+    p.setHidden(false);
+    expect(clock.pending()).toBe(1);
+    clock.advance(10);
+    expect(p.seriesRows()[0]?.cells[1]).toBe("123");
+    expect(p.runFrames()).toBeGreaterThan(0);
+  });
+
+  it("clears waveform buffer and resets stats via Clear Buffer button / C shortcut without unwatching", () => {
+    const p = boot(["sys.loop_hz"]);
+    p.post(types(indexOf("sys.loop_hz")));
+    p.post({
+      kind: "live-sample",
+      samples: [sample("sys.loop_hz", 10, 0), sample("sys.loop_hz", 50, 10)],
+    });
+    p.flush();
+    expect(p.traces().length).toBe(1);
+    expect(p.seriesRows()[0]?.cells[2]).toBe("10");
+
+    p.el("graph-clear-buffer").fire("click");
+    p.flush();
+    expect(p.legendNames()).toEqual(["sys.loop_hz"]);
+    expect(p.posted).toEqual([]);
+    expect(p.traces().length).toBe(0);
+    expect(p.seriesRows()[0]?.cells.slice(1, 6)).toEqual(["-", "-", "-", "-", "-"]);
+
+    // C shortcut also clears buffer
+    p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 77, 20)] });
+    p.flush();
+    expect(p.seriesRows()[0]?.cells[1]).toBe("77");
+    p.fireKey({ key: "c" });
+    p.flush();
+    expect(p.seriesRows()[0]?.cells[1]).toBe("-");
+    expect(p.posted).toEqual([]);
+  });
+
+  it("disambiguates colliding struct leaf names while keeping full path in title", () => {
+    const p = boot(["wheel[0].speed", "wheel[1].speed", "sys.loop_hz"]);
+    p.post(types(indexOf("wheel[0].speed", "wheel[1].speed", "sys.loop_hz")));
+    p.flush();
+    const rows = p.seriesRows();
+    expect(rows.map((r) => r.cells[0])).toEqual(["wheel[0].speed", "wheel[1].speed", "loop_hz"]);
+    expect(rows.map((r) => r.cellTitles[0])).toEqual(["wheel[0].speed", "wheel[1].speed", "sys.loop_hz"]);
+  });
+
+  it("clips traces on Y-lock, draws a 3px dot for 1-sample series, and guards modified/button shortcuts", () => {
+    const p = boot(["sys.loop_hz"]);
+    p.post(types(indexOf("sys.loop_hz")));
+    p.post({ kind: "live-sample", samples: [sample("sys.loop_hz", 42, 0)] });
+    p.flush();
+    expect(clipCalls).toBeGreaterThan(0);
+    expect(arcs.some((a) => a.r === 3 && a.fill === GRAPH_SERIES_COLORS[0])).toBe(true);
+
+    // Modifier keys must not trigger freeze/ylock/clear
+    p.fireKey({ key: " ", ctrlKey: true });
+    p.fireKey({ key: "y", metaKey: true });
+    p.fireKey({ key: "c", altKey: true });
+    p.fireKey({ key: " ", target: { tagName: "BUTTON" } });
+    expect(p.el("graph-freeze").className).not.toContain("active");
+    expect(p.el("graph-ylock").className).not.toContain("active");
+    expect(p.seriesRows()[0]?.cells[1]).toBe("42");
+
+    // Esc clears spotlight
+    p.byId("graph-readout-body").children[0]?.fire("click");
+    expect(p.byId("graph-readout-body").children[0]?.dataset["spotlight"]).toBe("true");
+    p.fireKey({ key: "Escape" });
+    expect(p.byId("graph-readout-body").children[0]?.dataset["spotlight"]).toBe("false");
+  });
+
+  it("uses Float64Array ring buffer with no splice() and updates telemetry pill", () => {
+    const script = scriptOf(graphPanelHtml([]));
+    expect(script).toContain("Float64Array");
+    expect(script).not.toContain(".splice(");
+
+    const p = boot(["sys.loop_hz"]);
+    p.post(types(indexOf("sys.loop_hz")));
+    p.post({
+      kind: "live-sample",
+      samples: [sample("sys.loop_hz", 100, 0), sample("sys.loop_hz", 101, 5), sample("sys.loop_hz", 102, 10)],
+    });
+    p.flush();
+    expect(p.el("graph-telemetry-text").textContent).toContain("200 Hz");
+    expect(p.el("graph-telemetry-text").textContent).toContain("CH 1/1");
+  });
+});

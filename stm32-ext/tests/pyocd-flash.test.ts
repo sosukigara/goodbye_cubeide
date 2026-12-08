@@ -8,9 +8,11 @@ import { setVenvDir } from "../src/env/venv.js";
 import { stubCliOnPath } from "./helpers/stub-cli.js";
 import { DEFAULT_FLASH_SETTINGS, type FlashSettings } from "../src/flash/backend.js";
 import {
+  MULTI_PROBE_MESSAGE,
   buildPyocdArgs,
   buildPyocdCommand,
   connectModeOf,
+  countProbesInListing,
   isElf,
   resolvePyocdPath,
   runPyocdFlash,
@@ -43,32 +45,47 @@ describe("pyocd flash command shape", () => {
     expect(buildPyocdArgs(MCU, none, { elfPath: ELF, confirmed: true }))
       .toContain("--no-reset");
   });
+  it("passes -O reset_type for software/hardware/core reset modes", () => {
+    expect(buildPyocdArgs(MCU, { ...DEFAULT_FLASH_SETTINGS, resetMode: "software-reset" }, { elfPath: ELF, confirmed: true }))
+      .toContain("reset_type=sw_sysresetreq");
+    expect(buildPyocdArgs(MCU, { ...DEFAULT_FLASH_SETTINGS, resetMode: "hardware-reset" }, { elfPath: ELF, confirmed: true }))
+      .toContain("reset_type=hw");
+    expect(buildPyocdArgs(MCU, { ...DEFAULT_FLASH_SETTINGS, resetMode: "core-reset" }, { elfPath: ELF, confirmed: true }))
+      .toContain("reset_type=sw_core");
+  });
   it("maps reset modes onto pyocd connect modes", () => {
     expect(connectModeOf("connect-under-reset")).toBe("under-reset");
     expect(connectModeOf("core-reset")).toBe("halt");
     expect(connectModeOf("software-reset")).toBe("halt");
   });
-  it("renders a one-line command for the log", () => {
+  it("renders a one-line command for the log (default and resolved cli)", () => {
     expect(buildPyocdCommand(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: true }))
       .toBe(`pyocd load --target stm32g474retx --format elf --connect under-reset ${ELF}`);
+    expect(buildPyocdCommand(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: true }, "/opt/venv/bin/pyocd"))
+      .toBe(`/opt/venv/bin/pyocd load --target stm32g474retx --format elf --connect under-reset ${ELF}`);
+  });
+  it("counts probe rows in pyocd list output", () => {
+    expect(countProbesInListing("No available debug probes are connected")).toBe(0);
+    expect(countProbesInListing("  #  Probe   Unique ID   Target\n  0  STLink  37FF…  n/a")).toBe(1);
+    expect(countProbesInListing("  0  STLink  AAA  n/a\n  1  JLink  BBB  n/a")).toBe(2);
   });
 });
 
 describe("pyocd flash safety rails", () => {
-  // runPyocdFlash resolves `pyocd` on PATH before consulting the injected
-  // spawn mock, so without a stub these tests see the not-found gate instead
-  // of their mocks. The stub is an empty executable: it only satisfies the
-  // existence check, every call still goes through the mock.
   let restorePath: (() => void) | undefined;
+  let existingElf: string;
   beforeEach(() => {
     restorePath = stubCliOnPath("pyocd");
+    const dir = mkdtempSync(join(tmpdir(), "stm32ext-pyocd-elf-"));
+    existingElf = join(dir, "firmware.elf");
+    writeFileSync(existingElf, "ELF");
   });
   afterEach(() => {
     restorePath?.();
     restorePath = undefined;
   });
   it("refuses a confirmless flash", async () => {
-    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: false });
+    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: existingElf, confirmed: false });
     expect(res.ok).toBe(false);
     expect(res.message).toMatch(/confirmation/i);
   });
@@ -77,6 +94,13 @@ describe("pyocd flash safety rails", () => {
       { elfPath: "firmware.bin", confirmed: true });
     expect(res.ok).toBe(false);
     expect(res.message).toMatch(/\.elf/);
+  });
+  it("refuses a missing .elf file before spawning pyocd", async () => {
+    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
+      { elfPath: "/no/such/missing.elf", confirmed: true },
+      () => { throw new Error("must not spawn when ELF is missing"); });
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/not found/i);
   });
   it("dry-run never spawns", async () => {
     const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
@@ -87,20 +111,22 @@ describe("pyocd flash safety rails", () => {
   });
   it("asks for the probe list first, because `pyocd load` waits forever without one", async () => {
     const seen: string[][] = [];
-    await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: ELF, confirmed: true },
+    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS, { elfPath: existingElf, confirmed: true },
       async (_cli, args) => {
         seen.push(args);
         return args[0] === "list"
           ? { exitCode: 0, stdout: "  #  Probe   Unique ID   Target\n  0  STLink  37FF…  n/a", stderr: "" }
           : { exitCode: 0, stdout: "Programmed OK", stderr: "" };
       });
+    expect(res.ok).toBe(true);
     expect(seen.map((a) => a[0])).toEqual(["list", "load"]);
     expect(seen[0]?.slice(0, 2)).toEqual(["list", "-q"]);
+    expect(res.command).toContain("pyocd");
   });
   it("refuses without programming when the listing shows no probe", async () => {
     const seen: string[][] = [];
     const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
-      { elfPath: ELF, confirmed: true },
+      { elfPath: existingElf, confirmed: true },
       async (_cli, args) => {
         seen.push(args);
         return { exitCode: 0, stdout: "No available debug probes are connected", stderr: "" };
@@ -111,9 +137,38 @@ describe("pyocd flash safety rails", () => {
     // `load` was never reached, so nothing was erased or programmed.
     expect(seen.map((a) => a[0])).toEqual(["list"]);
   });
+  it("refuses without programming when listing exits 0 with 0 probe rows", async () => {
+    const seen: string[][] = [];
+    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
+      { elfPath: existingElf, confirmed: true },
+      async (_cli, args) => {
+        seen.push(args);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      });
+    expect(res.ok).toBe(false);
+    expect(res.retryable).toBe(true);
+    expect(seen.map((a) => a[0])).toEqual(["list"]);
+  });
+  it("refuses without programming when multiple probes are connected", async () => {
+    const seen: string[][] = [];
+    const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
+      { elfPath: existingElf, confirmed: true },
+      async (_cli, args) => {
+        seen.push(args);
+        return {
+          exitCode: 0,
+          stdout: "  #  Probe   Unique ID   Target\n  0  STLink  AAA  n/a\n  1  STLink  BBB  n/a",
+          stderr: "",
+        };
+      });
+    expect(res.ok).toBe(false);
+    expect(res.retryable).toBe(false);
+    expect(res.message).toContain(MULTI_PROBE_MESSAGE);
+    expect(seen.map((a) => a[0])).toEqual(["list"]);
+  });
   it("probe-not-found is retryable and never auto-retried", async () => {
     const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
-      { elfPath: ELF, confirmed: true },
+      { elfPath: existingElf, confirmed: true },
       async (_cli, args) => (args[0] === "list"
         ? { exitCode: 0, stdout: "  0  STLink  37FF…  n/a", stderr: "" }
         : { exitCode: 1, stdout: "No ST-LINK found", stderr: "" }));
@@ -122,7 +177,7 @@ describe("pyocd flash safety rails", () => {
   });
   it("reports the CLI cause on a generic failure", async () => {
     const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
-      { elfPath: ELF, confirmed: true },
+      { elfPath: existingElf, confirmed: true },
       async (_cli, args) => (args[0] === "list"
         ? { exitCode: 0, stdout: "  0  STLink  37FF…  n/a", stderr: "" }
         : { exitCode: 1, stdout: "", stderr: "Erase failed: sector 3" }));
@@ -131,7 +186,7 @@ describe("pyocd flash safety rails", () => {
   });
   it("treats a hung listing as retryable rather than waiting on it", async () => {
     const res = await runPyocdFlash(MCU, DEFAULT_FLASH_SETTINGS,
-      { elfPath: ELF, confirmed: true },
+      { elfPath: existingElf, confirmed: true },
       async () => ({ exitCode: 1, stdout: "", stderr: "", timedOut: true }));
     expect(res.ok).toBe(false);
     expect(res.retryable).toBe(true);
@@ -140,19 +195,11 @@ describe("pyocd flash safety rails", () => {
 });
 
 describe("flash helpers", () => {
-  // This probes the real PATH, so it can only be true on a machine that has
-  // pyocd. A contributor without one got a red suite saying nothing about
-  // this code — the same trap as the build-ext/ ELF case. Skipped rather than
-  // deleted: where pyocd IS installed it still guards the lookup, which is
-  // what broke a desktop-launched VS Code with a truncated PATH.
   it.skipIf(!resolvePyocdPath("").found)("finds pyocd when it is installed", () => {
     expect(resolvePyocdPath("").cli).toMatch(/pyocd/);
     expect(resolvePyocdPath("").found).toBe(true);
   });
   it("searches the setup venv, where autoSetup actually installs pyocd", () => {
-    // The regression: the lookup was a private PATH-only loop, so a machine
-    // whose only pyocd came from first-run setup could watch live values (the
-    // sidecar runs on the venv interpreter) but never flash.
     const dir = mkdtempSync(join(tmpdir(), "stm32ext-venv-pyo-"));
     writeFileSync(join(dir, "pyvenv.cfg"), "");
     const bin = join(dir, "bin");
@@ -168,17 +215,11 @@ describe("flash helpers", () => {
     }
   });
   it("only accepts a real .elf path", () => {
-    // Built in a temp dir rather than against build-ext/: this asserts the
-    // extension AND the file-exists half of the check, and a checkout that has
-    // never been built has no build-ext/ to find. Failing on a missing local
-    // artifact told the reader nothing about the code under test.
     const dir = mkdtempSync(join(tmpdir(), "stm32ext-elf-"));
     const elf = join(dir, "unit_omni3.elf");
     writeFileSync(elf, "");
     expect(isElf(elf)).toBe(true);
     expect(isElf(join(dir, "firmware.bin"))).toBe(false);
-    // Right extension, no such file: still refused, so a stale path is never
-    // handed to `pyocd load`.
     expect(isElf(join(dir, "absent.elf"))).toBe(false);
   });
 });

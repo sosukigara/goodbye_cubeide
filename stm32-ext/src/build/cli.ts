@@ -7,11 +7,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { eclipseWorkspaceRoot, parseCproject } from "../parser/index.js";
+import { resolveTool } from "./backend.js";
 import {
   artifactOf,
   debugBuildDirOf,
   discoverSources,
   linkerAbsOf,
+  renderCompileCommands,
   renderNinja,
   resolveIncludes,
 } from "./ninjaGen.js";
@@ -39,27 +41,29 @@ export function main(argv: readonly string[]): number {
   }
   const projectRoot = resolve(projectRootRaw);
   const outDirAbs = isAbsolute(outDirRaw) ? outDirRaw : resolve(process.cwd(), outDirRaw);
-  if (outDirAbs.includes(`${"/"}Debug`) && basename(outDirAbs) === "Debug") {
+  if (basename(outDirAbs).toLowerCase() === "debug") {
     process.stderr.write("refusing to write into a Debug/ directory; use an independent build-ext/ dir\n");
     return 2;
   }
   const projectName = basename(projectRoot);
   const xml = readFileSync(cproject, "utf8");
+  const defaultRoot = eclipseWorkspaceRoot(projectRoot, (p) => existsSync(p));
   const cfg = parseCproject(xml, {
     projectNameHint: projectName,
+    projectDir: projectRoot,
     workspaceRoots: { [projectName]: projectRoot },
     // ${workspace_loc} is the workspace root that CONTAINS the project, so
     // anchoring it on the project dir resolved shared header paths to a
     // directory that does not exist.
-    defaultRoot: eclipseWorkspaceRoot(projectRoot, (p) => existsSync(p)),
+    defaultRoot,
   });
   const debugBuildDirAbs = debugBuildDirOf(cfg, projectRoot);
   const linkerAbs = linkerAbsOf(cfg, projectRoot);
   const includesAbs = resolveIncludes(cfg.includes, debugBuildDirAbs);
   const artifactName = argValue(argv, "--artifact") ?? artifactOf(cfg);
-  const { sources, warnings } = discoverSources(projectRoot, cfg.sourceEntries);
-  const useCcache = !argv.includes("--no-ccache");
-  const ninja = renderNinja({
+  const { sources, warnings } = discoverSources(projectRoot, cfg.sourceEntries, cfg.sourceExclusions);
+  const useCcache = !argv.includes("--no-ccache") && resolveTool("ccache").found;
+  const renderInput = {
     cfg,
     projectRoot,
     outDirAbs,
@@ -69,10 +73,13 @@ export function main(argv: readonly string[]): number {
     linkerAbs,
     includesAbs,
     debugBuildDirAbs,
-  });
+  };
+  const ninja = renderNinja(renderInput);
+  const compdb = renderCompileCommands(renderInput);
   mkdirSync(outDirAbs, { recursive: true });
   mkdirSync(join(outDirAbs, "obj"), { recursive: true });
   writeFileSync(join(outDirAbs, "build.ninja"), ninja);
+  writeFileSync(join(outDirAbs, "compile_commands.json"), compdb);
   writeFileSync(join(outDirAbs, "sources.list"), sources.map((s) => `${s.kind} ${s.relPath}`).join("\n") + "\n");
   const summary = {
     project: cfg.projectName,

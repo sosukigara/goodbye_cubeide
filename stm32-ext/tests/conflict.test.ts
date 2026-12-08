@@ -7,9 +7,23 @@ describe("cubeide conflict detection", () => {
     expect(r.cubeIde).toBe(true);
     expect(r.details).toContain("stm32cubeide_wa");
   });
-  it("detects stlink server/gdbserver holders", () => {
+  it("detects stlink server/gdbserver holders including Linux 15-char truncation", () => {
     expect(detectConflicts("stlink-server\n").cubeIde).toBe(true);
     expect(detectConflicts("ST-Link_gdbserver\n").cubeIde).toBe(true);
+    expect(detectConflicts("ST-Link_gdbserv\n")).toEqual({ cubeIde: true, details: ["ST-Link_gdbserv"] });
+  });
+  it("detects macOS full-path comm and Windows tasklist CSV lines with clean names", () => {
+    const mac = detectConflicts("/Applications/STM32CubeIDE.app/Contents/MacOS/stlink-server\n");
+    expect(mac).toEqual({ cubeIde: true, details: ["stlink-server"] });
+
+    const win = detectConflicts(
+      '"System Idle Process","0","Services","0","8 K"\r\n'
+      + '"STM32CubeIDE.exe","1234","Console","1","120,000 K"\r\n'
+      + '"ST-Link_gdbserver.exe","5678","Console","1","15,000 K"\r\n'
+      + '"stlink-server.exe","9012","Console","1","8,000 K"\r\n',
+    );
+    expect(win.cubeIde).toBe(true);
+    expect(win.details).toEqual(["STM32CubeIDE", "ST-Link_gdbserver", "stlink-server"]);
   });
   it("clean tree reports no conflict", () => {
     const r = detectConflicts("init\ncode\nnode\npython3\n");

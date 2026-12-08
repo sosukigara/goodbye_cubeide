@@ -22,9 +22,14 @@ export interface BuildConfiguration {
   readonly buildPathResolved: string;
   readonly debugLevel: string;
   readonly optimizationRaw: string | undefined;
+  readonly cStandard?: string | undefined;
   readonly cppStandard: string | undefined;
   /** Verbatim "false"->false, "true"->true, absent->undefined. */
   readonly noExceptions: boolean | undefined;
+  /** Verbatim "false"->false, "true"->true, absent->undefined. */
+  readonly noRtti?: boolean | undefined;
+  readonly prebuildStep?: string | undefined;
+  readonly postbuildStep?: string | undefined;
 }
 
 export interface ProjectConfig {
@@ -40,7 +45,13 @@ export interface ProjectConfig {
   readonly linkerScriptRaw: string;
   readonly linkerScriptResolved: string;
   readonly sourceEntries: readonly string[];
+  /** Relative exclusion patterns from <entry kind="sourcePath" excluding="...">. */
+  readonly sourceExclusions?: readonly string[];
   readonly otherLinkerFlags: readonly string[];
+  /** Linker -L library search paths. */
+  readonly libraryPaths?: readonly string[];
+  /** Linker -l library names. */
+  readonly libraries?: readonly string[];
   readonly configurations: readonly BuildConfiguration[];
   readonly mcuFlags: McuFlags;
   /** Non-fatal notes: unknown MCU, empty sourceEntries, divergence, unresolvable paths. */
@@ -61,6 +72,10 @@ export interface ParseOptions {
   readonly workspaceRoots?: Readonly<Record<string, string>>;
   /** Workspace root used when ${workspace_loc} has no explicit project segment. */
   readonly defaultRoot?: string;
+  /** Absolute project directory used to resolve ${ProjDirPath}. */
+  readonly projectDir?: string;
+  /** Active configuration name used to resolve ${ConfigName}. */
+  readonly configName?: string;
 }
 
 export interface MergeResult {

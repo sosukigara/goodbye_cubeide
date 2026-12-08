@@ -36,9 +36,24 @@ export interface ResolvedSymbol {
   readonly bitOffset?: number;
 }
 
+/** Per-leaf metadata entry in `elf_resolve.py`'s `index` map. */
+export interface IndexEntry {
+  readonly size: number;
+  readonly kind: LeafKind;
+  readonly signed: boolean;
+  readonly type: string;
+  readonly enumerators?: readonly Enumerator[];
+  readonly length?: number;
+  readonly bitSize?: number;
+  readonly bitOffset?: number;
+}
+
 /** Display-only mirror of the DWARF structure (D9: nested children). */
 export interface TypeNode {
   readonly name: string;
+  readonly path?: string;
+  readonly offset?: number;
+  readonly display?: string;
   readonly address: string;
   readonly size: number;
   readonly type: string;
@@ -49,6 +64,8 @@ export interface TypeNode {
   readonly length?: number;
   readonly bitSize?: number;
   readonly bitOffset?: number;
+  readonly truncated?: boolean;
+  readonly totalElements?: number;
 }
 
 export interface ElfResolution {
@@ -65,6 +82,9 @@ export interface ElfResolution {
    * Widened (not normalized) so the host stays faithful to the wire shape;
    * consumers must treat null and undefined identically. */
   readonly tree?: TypeNode | null;
+  readonly roots?: readonly TypeNode[];
+  readonly index?: Readonly<Record<string, IndexEntry>>;
+  readonly catalogSkipped?: number;
 }
 
 export interface ElfResolveRunner {
@@ -84,14 +104,14 @@ const KNOWN_KINDS: readonly string[] = [
  * nm+readelf backend cannot know). Only used when `kind` is absent.
  */
 function kindFromType(type: string): LeafKind {
-  const t = type.toLowerCase();
+  const t = type.trim().toLowerCase();
   if (t === "bool" || t === "_bool") {
     return "bool";
   }
-  if (/\b(float|double)\b/.test(t)) {
+  if (/\b(float|double)\b/.test(t) && !/\*|\[\d*\]$/.test(t)) {
     return "float";
   }
-  if (/\b(char|wchar_t)\b/.test(t)) {
+  if (/^(?:const\s+|volatile\s+)*(?:char|wchar_t)\s*\[\d+\]$/.test(t)) {
     return "string";
   }
   if (/\[\d*\]$/.test(t)) {
@@ -150,7 +170,9 @@ function extras(
   readonly bitOffset?: number;
   readonly signed: boolean;
 } {
-  const enumerators = kind === "enum" ? parseEnumerators(o["enumerators"]) : undefined;
+  const enumerators = (kind === "enum" || kind === "bitfield")
+    ? parseEnumerators(o["enumerators"])
+    : undefined;
   const length = num(o["length"]);
   const bitSize = num(o["bit_size"]) ?? num(o["bitSize"]);
   const bitOffset = num(o["bit_offset"]) ?? num(o["bitOffset"]);
@@ -180,6 +202,11 @@ function parseTypeNode(v: unknown, depth = 0): TypeNode | undefined {
       }
     }
   }
+  const path = typeof o["path"] === "string" ? o["path"] : undefined;
+  const offset = num(o["offset"]);
+  const display = typeof o["display"] === "string" ? o["display"] : undefined;
+  const truncated = o["truncated"] === true ? true : undefined;
+  const totalElements = num(o["totalElements"]) ?? num(o["total_elements"]);
   return {
     name: typeof o["name"] === "string" ? o["name"] : "",
     address: typeof o["address"] === "string" ? o["address"] : "",
@@ -187,8 +214,38 @@ function parseTypeNode(v: unknown, depth = 0): TypeNode | undefined {
     type,
     kind,
     children,
+    ...(path === undefined ? {} : { path }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(display === undefined ? {} : { display }),
+    ...(truncated === undefined ? {} : { truncated }),
+    ...(totalElements === undefined ? {} : { totalElements }),
     ...extras(o, kind, signed),
   };
+}
+
+function parseIndexMap(v: unknown): Readonly<Record<string, IndexEntry>> | undefined {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    return undefined;
+  }
+  const out: Record<string, IndexEntry> = Object.create(null);
+  let count = 0;
+  for (const [k, rawEntry] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof rawEntry !== "object" || rawEntry === null) {
+      continue;
+    }
+    const o = rawEntry as Record<string, unknown>;
+    const type = typeof o["type"] === "string" ? o["type"] : "?";
+    const kind = asKind(o["kind"], type);
+    const signed = typeof o["signed"] === "boolean" ? o["signed"] : signedFromType(type);
+    out[k] = {
+      size: num(o["size"]) ?? 0,
+      kind,
+      type,
+      ...extras(o, kind, signed),
+    };
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
 }
 
 function parseHex(s: string): number | undefined {
@@ -250,7 +307,19 @@ export function parseElfResolutionJson(stdout: string): ElfResolution {
   const unresolved: string[] = Array.isArray(r["unresolved"])
     ? (r["unresolved"] as unknown[]).filter((x): x is string => typeof x === "string")
     : [];
-  const tree = parseTypeNode(r["tree"]);
+  const tree = r["tree"] === null ? null : parseTypeNode(r["tree"]);
+  let roots: TypeNode[] | undefined;
+  if (Array.isArray(r["roots"])) {
+    roots = [];
+    for (const item of r["roots"]) {
+      const node = parseTypeNode(item);
+      if (node !== undefined) {
+        roots.push(node);
+      }
+    }
+  }
+  const index = parseIndexMap(r["index"]);
+  const catalogSkipped = num(r["catalog_skipped"]) ?? num(r["catalogSkipped"]);
   return {
     elf: typeof r["elf"] === "string" ? r["elf"] : "",
     base,
@@ -261,6 +330,9 @@ export function parseElfResolutionJson(stdout: string): ElfResolution {
     symbols,
     unresolved,
     ...(tree === undefined ? {} : { tree }),
+    ...(roots === undefined ? {} : { roots }),
+    ...(index === undefined ? {} : { index }),
+    ...(catalogSkipped === undefined ? {} : { catalogSkipped }),
   };
 }
 

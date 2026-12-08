@@ -7,17 +7,49 @@ export interface ConflictStatus {
   readonly details: readonly string[];
 }
 
-/** Scan `ps` comm output for CubeIDE-related processes. Pure. */
+/**
+ * Normalize one line of `ps -eo comm` (Linux/macOS) or `tasklist /FO CSV /NH` (Windows)
+ * to a clean process basename without quotes or trailing `.exe`.
+ */
+function extractProcessName(rawLine: string): string {
+  let token = rawLine.trim();
+  if (!token) {
+    return "";
+  }
+  // Windows `tasklist /FO CSV /NH`: `"stm32cubeide.exe","1234","Console",...`
+  if (token.startsWith('"')) {
+    const close = token.indexOf('"', 1);
+    if (close > 1) {
+      token = token.slice(1, close);
+    } else {
+      token = token.replace(/^"+|"+$/g, "");
+    }
+  }
+  // macOS `ps -eo comm` (or Windows paths) may include directory prefixes
+  const slash = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  if (slash >= 0) {
+    token = token.slice(slash + 1);
+  }
+  // Strip Windows `.exe` extension (case-insensitive)
+  if (token.toLowerCase().endsWith(".exe")) {
+    token = token.slice(0, -4);
+  }
+  return token.trim();
+}
+
+/** Scan `ps` / `tasklist` output for CubeIDE-related processes. Pure. */
 export function detectConflicts(psOutput: string): ConflictStatus {
   const hits: string[] = [];
   for (const raw of psOutput.split("\n")) {
-    const name = raw.trim().toLowerCase();
-    if (!name) {
+    const clean = extractProcessName(raw);
+    if (!clean) {
       continue;
     }
+    const name = clean.toLowerCase();
+    // Note: Linux `ps -eo comm` truncates process names to 15 chars (`st-link_gdbserv`).
     if (name.includes("stm32cubeide") || name === "stm32cubeide_wa" || name === "stlink-server"
-      || name.includes("st-link_cli") || name.includes("st-link_gdbserver")) {
-      hits.push(raw.trim());
+      || name.includes("st-link_cli") || name.includes("st-link_gdbserv")) {
+      hits.push(clean);
     }
   }
   return { cubeIde: hits.length > 0, details: hits };

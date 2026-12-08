@@ -9,7 +9,9 @@
 
 export const DEFAULT_CLI = "STM32_Programmer_CLI";
 
-const BUNDLE_PLUGIN_PREFIX = "com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.linux64_";
+const BUNDLE_PLUGIN_PREFIX_LINUX = "com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.linux64_";
+const BUNDLE_PLUGIN_PREFIX_MACOS = "com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.macos64_";
+const BUNDLE_PLUGIN_PREFIX_WIN = "com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.win32_";
 /** A programming run past this is a hung probe, not a slow flash. */
 const FLASH_TIMEOUT_MS = 5 * 60_000;
 
@@ -69,7 +71,7 @@ export const CLI_INSTALL_GUIDE = [
   "Until then, dry-run mode validates the command shape without hardware.",
 ].join("\n");
 
-import { readdirSync, statSync } from "node:fs";
+import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { PROBE_BUSY_MESSAGE, isProbeBusyOutput } from "../probe/conflict.js";
@@ -78,20 +80,51 @@ function quoteArg(arg: string): string {
   return /[\s"']/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
 }
 
-/** Canonical argv: -c port=<IFACE> -w <elf> -v -rst. -v is unconditional. */
+/**
+ * Build CubeProgrammer CLI argv with resetMode mapping.
+ * -v is unconditional; -rst is emitted unless resetMode === "none".
+ */
 export function buildFlashArgs(settings: FlashSettings, req: FlashRequest): string[] {
-  return ["-c", `port=${settings.iface}`, "-w", req.elfPath, "-v", "-rst"];
+  const args: string[] = ["-c", `port=${settings.iface}`];
+  switch (settings.resetMode) {
+    case "connect-under-reset":
+      args.push("mode=UR");
+      break;
+    case "hardware-reset":
+      args.push("reset=HWrst");
+      break;
+    case "software-reset":
+      args.push("reset=SWrst");
+      break;
+    case "core-reset":
+      args.push("reset=CRst");
+      break;
+    case "none":
+      break;
+  }
+  args.push("-w", req.elfPath, "-v");
+  if (settings.resetMode !== "none") {
+    args.push("-rst");
+  }
+  return args;
 }
 
 export function buildFlashCommand(settings: FlashSettings, req: FlashRequest): string {
   const cli = quoteArg(settings.cliPath || DEFAULT_CLI);
-  return [cli, ...buildFlashArgs(settings, req).map((a, i) => (i === 3 ? quoteArg(a) : a))].join(" ");
+  return [cli, ...buildFlashArgs(settings, req).map(quoteArg)].join(" ");
+}
+
+function platformCliNames(name: string): string[] {
+  if (process.platform === "win32" && !name.toLowerCase().endsWith(".exe")) {
+    return [`${name}.exe`, name];
+  }
+  return [name];
 }
 
 /**
  * Resolve the CLI binary: explicit absolute path first, then PATH, then
- * well-known install locations (user STM32CubeProgrammer dir, CubeIDE
- * bundle under /opt/st). Never throws; reports what was searched.
+ * well-known install locations (Linux, macOS, Windows STM32CubeProgrammer &
+ * CubeIDE bundles). Never throws; reports what was searched.
  */
 export function resolveCliPath(configured: string): { cli: string; searched: string[]; found: boolean } {
   const name = configured.trim() || DEFAULT_CLI;
@@ -100,20 +133,35 @@ export function resolveCliPath(configured: string): { cli: string; searched: str
     searched.push(name);
     return { cli: name, searched, found: isExecutable(name) };
   }
+  const names = platformCliNames(name);
   for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
     if (!dir) {
       continue;
     }
-    const full = join(dir, name);
-    searched.push(full);
-    if (isExecutable(full)) {
-      return { cli: full, searched, found: true };
+    for (const n of names) {
+      const full = join(dir, n);
+      searched.push(full);
+      if (isExecutable(full)) {
+        return { cli: full, searched, found: true };
+      }
     }
   }
-  const candidates = [
-    join(homedir(), "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer", "bin", name),
-    ...cubeIdeBundledClis(name),
-  ];
+  const candidates: string[] = [];
+  for (const n of names) {
+    candidates.push(join(homedir(), "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer", "bin", n));
+    if (process.platform === "darwin") {
+      candidates.push(
+        join("/Applications", "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer",
+          "STM32CubeProgrammer.app", "Contents", "MacOs", "bin", n),
+      );
+    } else if (process.platform === "win32") {
+      const pf = process.env["ProgramFiles"] ?? "C:\\Program Files";
+      const pf86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+      candidates.push(join(pf, "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer", "bin", n));
+      candidates.push(join(pf86, "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer", "bin", n));
+    }
+    candidates.push(...cubeIdeBundledClis(n));
+  }
   for (const full of candidates) {
     searched.push(full);
     if (isExecutable(full)) {
@@ -126,15 +174,53 @@ export function resolveCliPath(configured: string): { cli: string; searched: str
 function isExecutable(path: string): boolean {
   try {
     const st = statSync(path);
-    return st.isFile();
+    if (!st.isFile()) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      accessSync(path, constants.X_OK);
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
-/** STM32_Programmer_CLI copies bundled inside CubeIDE installs (/opt/st). */
+/** STM32_Programmer_CLI copies bundled inside CubeIDE installs (Linux/macOS/Windows). */
 function cubeIdeBundledClis(name: string): string[] {
   const out: string[] = [];
+  const scanPlugins = (pluginsDir: string, prefix: string): void => {
+    let plugins: string[];
+    try {
+      plugins = readdirSync(pluginsDir);
+    } catch {
+      return;
+    }
+    for (const plugin of plugins) {
+      if (plugin.startsWith(prefix)) {
+        out.push(join(pluginsDir, plugin, "tools", "bin", name));
+      }
+    }
+  };
+
+  if (process.platform === "darwin") {
+    scanPlugins("/Applications/STM32CubeIDE.app/Contents/Eclipse/plugins", BUNDLE_PLUGIN_PREFIX_MACOS);
+    return out;
+  }
+
+  if (process.platform === "win32") {
+    let roots: string[];
+    try {
+      roots = readdirSync("C:\\ST");
+    } catch {
+      return out;
+    }
+    for (const root of roots) {
+      scanPlugins(join("C:\\ST", root, "STM32CubeIDE", "plugins"), BUNDLE_PLUGIN_PREFIX_WIN);
+    }
+    return out;
+  }
+
   let roots: string[];
   try {
     roots = readdirSync("/opt/st");
@@ -142,17 +228,7 @@ function cubeIdeBundledClis(name: string): string[] {
     return out;
   }
   for (const root of roots) {
-    let plugins: string[];
-    try {
-      plugins = readdirSync(join("/opt/st", root, "plugins"));
-    } catch {
-      continue;
-    }
-    for (const plugin of plugins) {
-      if (plugin.startsWith(BUNDLE_PLUGIN_PREFIX)) {
-        out.push(join("/opt/st", root, "plugins", plugin, "tools", "bin", name));
-      }
-    }
+    scanPlugins(join("/opt/st", root, "plugins"), BUNDLE_PLUGIN_PREFIX_LINUX);
   }
   return out;
 }
@@ -187,11 +263,23 @@ export type SpawnFn = (
   cli: string,
   args: string[],
   timeoutMs?: number,
-) => Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean }>;
+  signal?: AbortSignal,
+) => Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean; aborted?: boolean }>;
+
+function isEnoentError(err: unknown): boolean {
+  if (err && typeof err === "object" && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bENOENT\b/.test(msg);
+}
 
 function validateRequest(settings: FlashSettings, req: FlashRequest): string | null {
   if (!req.confirmed) {
     return "Flash refused: user confirmation required (confirmless write is forbidden).";
+  }
+  if (settings.probe === "J-LINK") {
+    return "Flash refused: STM32_Programmer_CLI only supports ST-LINK (probe=J-LINK is not supported; use pyOCD).";
   }
   if (!req.elfPath || req.elfPath.trim().length === 0) {
     return "Flash refused: empty ELF path.";
@@ -248,15 +336,18 @@ export async function runFlash(
     spawn = spawnCli;
   }
   const started = Date.now();
-  let out: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
+  let out: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean; aborted?: boolean };
   try {
     out = await spawn(resolved.cli, buildFlashArgs(effSettings, req), FLASH_TIMEOUT_MS);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
+    const message = isEnoentError(err)
+      ? `${CLI_INSTALL_GUIDE}\n(spawn failed: ${detail})`
+      : `STM32_Programmer_CLI spawn failed: ${detail}`;
     return {
       ok: false,
       command,
-      message: `${CLI_INSTALL_GUIDE}\n(spawn failed: ${detail})`,
+      message,
       retryable: false,
       details: [...headDetails, `spawn error after ${Date.now() - started}ms: ${detail}`],
     };

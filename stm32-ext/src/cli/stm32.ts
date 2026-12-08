@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // CLI entry: `get|set|ls|info|setup|flash|poll` dispatch over scripts/probe_op.py
 // (flash goes through src/flash/pyocd.ts instead).
 //
@@ -10,13 +11,16 @@
 // Wire contract: stdout is ALWAYS exactly one JSON object (the worker's reply
 // verbatim, or a `{ok:false, ..., stage}` error). All human text — worker
 // stderr, the confirmation prompt, audit lines — goes to stderr. The only
-// stdout exception is `--help`, which prints text and exits 0.
+// stdout exceptions are `--help` and `--version`, which print text and exit 0.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { activeVenvDir, setVenvDir, sidecarPython } from "../env/venv.js";
-import { DEFAULT_FLASH_SETTINGS, type FlashResult } from "../flash/backend.js";
-import { runPyocdFlash } from "../flash/pyocd.js";
+import { DEFAULT_FLASH_SETTINGS, isProbeNotFound, type FlashResult } from "../flash/backend.js";
+import { NO_PROBE_MESSAGE, runPyocdFlash } from "../flash/pyocd.js";
 import type { SpawnResult } from "../flash/spawn.js";
+import { isProbeBusyOutput, PROBE_BUSY_MESSAGE } from "../probe/conflict.js";
 import { gateWrite } from "./policy.js";
 import { checkPreflight, type PreflightVerdict } from "./preflight.js";
 import {
@@ -35,21 +39,78 @@ export { defaultSpawnWorker };
 /** Flags that consume the following argv token. */
 const VALUE_FLAGS = new Set(["--resolution", "--elf", "--target", "--interval-ms", "--count"]);
 
-/** Split argv into the command plus its positional args, skipping flags. */
-function splitCommand(argv: readonly string[]): { cmd: string | undefined; args: string[] } {
+/** Boolean flags accepted by the CLI. */
+const BOOL_FLAGS = new Set(["--mock", "--yes", "--dry-run", "--help", "-h", "--version", "-V", "--json"]);
+
+/** Read package version for `--version` / `-V`. */
+function readCliVersion(): string {
+  const baseDir = typeof __dirname === "string" ? __dirname : process.cwd();
+  for (const rel of [join("..", "..", "package.json"), "package.json"]) {
+    try {
+      const raw = readFileSync(join(baseDir, rel), "utf8");
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim() !== "") {
+        return parsed.version.trim();
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return "0.0.0";
+}
+
+/** Split argv into the command plus its positional args, rejecting unknown flags and missing flag values. */
+function splitCommand(argv: readonly string[]): {
+  cmd: string | undefined;
+  args: string[];
+  error?: string | undefined;
+} {
   let cmd: string | undefined;
   const args: string[] = [];
-  let skipNext = false;
-  for (const token of argv) {
-    if (skipNext) {
-      skipNext = false;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i] as string;
+    if (afterDoubleDash) {
+      if (cmd === undefined) {
+        cmd = token;
+      } else {
+        args.push(token);
+      }
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
       continue;
     }
     if (VALUE_FLAGS.has(token)) {
-      skipNext = true;
+      const next = argv[i + 1];
+      if (
+        next === undefined
+        || VALUE_FLAGS.has(next)
+        || BOOL_FLAGS.has(next)
+        || next.startsWith("--")
+      ) {
+        return { cmd, args, error: `missing value for ${token}` };
+      }
+      i++;
       continue;
     }
     if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq > 0) {
+        const flagName = token.slice(0, eq);
+        if (VALUE_FLAGS.has(flagName)) {
+          continue;
+        }
+        return { cmd, args, error: `unknown option: ${flagName}` };
+      }
+      if (BOOL_FLAGS.has(token)) {
+        continue;
+      }
+      return { cmd, args, error: `unknown option: ${token}` };
+    }
+    if (BOOL_FLAGS.has(token)) {
       continue;
     }
     if (cmd === undefined) {
@@ -86,7 +147,7 @@ function usage(): string {
     "  setup                 install pyocd + pyelftools into the CLI venv",
     "  flash <elf>           write firmware via pyOCD (TTY prompt or --yes, --dry-run)",
     "  poll <name...>        sample live symbols N times (--count/--interval-ms)",
-    "options: --elf <path> --target <id> --resolution <path> --mock --yes --dry-run --count <n> --interval-ms <n> --help",
+    "options: --elf <path> --target <id> --resolution <path> --mock --yes --dry-run --count <n> --interval-ms <n> --json --version --help",
     "env: STM32_ELF STM32_TARGET",
   ].join("\n");
 }
@@ -153,6 +214,10 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
     toStdout(usage() + "\n");
     return 0;
   }
+  if (argv.includes("--version") || argv.includes("-V")) {
+    toStdout(`stm32 ${readCliVersion()}\n`);
+    return 0;
+  }
 
   const emit = (payload: unknown): void => {
     toStdout(JSON.stringify(payload) + "\n");
@@ -212,7 +277,10 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
     return out.exitCode;
   };
 
-  const { cmd, args } = splitCommand(argv);
+  const { cmd, args, error: parseError } = splitCommand(argv);
+  if (parseError !== undefined) {
+    return fail(cmd ?? null, "preflight", parseError);
+  }
 
   switch (cmd) {
     case "get": {
@@ -318,10 +386,14 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
         const detail = err instanceof Error ? err.message : String(err);
         return fail("setup", "op", `setup failed: ${detail}`);
       }
-      emit({ op: "setup", ...result });
+      if (result.ok) {
+        emit({ op: "setup", ...result });
+        return 0;
+      }
+      emit({ op: "setup", stage: "op", error: result.detail, ...result });
       // 2, not 1: every other host-side failure here goes through fail(),
       // which is the documented "usage / resolve / refusal" code.
-      return result.ok ? 0 : 2;
+      return 2;
     }
 
     case "flash": {
@@ -385,11 +457,31 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
       for (const line of result.details ?? []) {
         toStderr(`${line}\n`);
       }
-      emit({ ok: result.ok, op: "flash", command: result.command, message: result.message, ...(result.dryRun === true ? { dryRun: true } : {}) });
-      // 2, not 1: a failed flash is a refusal/operation failure like every other
-      // host-side failure here, and the documented exit-code set is
-      // 0 / 2 / 3 / 5 / 6. An agent branching on that set hit an undefined 1.
-      return result.ok ? 0 : 2;
+      if (result.ok) {
+        emit({ ok: true, op: "flash", command: result.command, message: result.message, ...(result.dryRun === true ? { dryRun: true } : {}) });
+        return 0;
+      }
+      emit({
+        ok: false,
+        op: "flash",
+        stage: "op",
+        error: result.message,
+        command: result.command,
+        message: result.message,
+      });
+      // Map probe-busy (5) and no-probe (3) to match the documented exit-code set
+      // 0 / 2 / 3 / 5 / 6; other flash failures (e.g. verify) remain 2.
+      if (isProbeBusyOutput(result.message) || result.message.includes(PROBE_BUSY_MESSAGE)) {
+        return 5;
+      }
+      if (
+        isProbeNotFound(result.message)
+        || result.message.includes(NO_PROBE_MESSAGE)
+        || /プローブ未検出|no probe|no available debug probes/i.test(result.message)
+      ) {
+        return 3;
+      }
+      return 2;
     }
 
     case "poll": {
@@ -448,8 +540,8 @@ export async function main(argv: readonly string[], deps?: CliDeps | undefined):
   }
 }
 
-// Entry point when executed as `node out/cli/stm32.js ...` (CJS output: no import.meta).
-if ((process.argv[1] ?? "").endsWith("stm32.js")) {
+// Entry point when executed directly or via npm `bin` symlink (CJS output).
+if (typeof require !== "undefined" && require.main === module) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

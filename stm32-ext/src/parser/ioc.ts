@@ -9,7 +9,44 @@ function unescapePropValue(v: string): string {
   if (v.indexOf("\\") === -1) {
     return v;
   }
-  return v.replace(/\\([:=\\])/g, "$1");
+  return v.replace(/\\(?:u([0-9a-fA-F]{4})|([:=\\nrt ]))/g, (match, uni: string | undefined, ch: string | undefined) => {
+    if (uni !== undefined) {
+      return String.fromCharCode(Number.parseInt(uni, 16));
+    }
+    switch (ch) {
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      default:
+        return ch ?? match;
+    }
+  });
+}
+
+function hasTrailingContinuation(line: string): boolean {
+  let count = 0;
+  for (let i = line.length - 1; i >= 0 && line.charCodeAt(i) === 92; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+function findPropSeparator(line: string): number {
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c === 92) {
+      i++; // skip escaped char
+      continue;
+    }
+    if (c === 61 || c === 58) {
+      // '=' or ':'
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function parseIoc(iocText: string): IocConfig {
@@ -18,29 +55,51 @@ export function parseIoc(iocText: string): IocConfig {
   let pos = len > 0 && iocText.charCodeAt(0) === 0xfeff ? 1 : 0; // skip UTF-8 BOM
 
   while (pos < len) {
-    let end = iocText.indexOf("\n", pos);
-    if (end === -1) {
-      end = len;
-    }
-    const lineEnd = end > pos && iocText.charCodeAt(end - 1) === 13 ? end - 1 : end;
-    const t = iocText.slice(pos, lineEnd).trim();
-    pos = end + 1;
+    let logical = "";
+    let firstLine = true;
+    while (pos < len) {
+      let end = iocText.indexOf("\n", pos);
+      if (end === -1) {
+        end = len;
+      }
+      const lineEnd = end > pos && iocText.charCodeAt(end - 1) === 13 ? end - 1 : end;
+      const chunk = iocText.slice(pos, lineEnd);
+      pos = end + 1;
 
-    if (t.length === 0) {
+      if (firstLine) {
+        const trimmed = chunk.trim();
+        if (trimmed.length === 0) {
+          logical = "";
+          break;
+        }
+        const first = trimmed.charCodeAt(0);
+        if (first === 35 || first === 33) {
+          // '#' or '!' comment in Java .properties
+          logical = "";
+          break;
+        }
+        logical = trimmed;
+        firstLine = false;
+      } else {
+        logical += chunk.trimStart();
+      }
+
+      if (!hasTrailingContinuation(logical)) {
+        break;
+      }
+      logical = logical.slice(0, -1);
+    }
+
+    if (logical.length === 0) {
       continue;
     }
-    const first = t.charCodeAt(0);
-    if (first === 35 || first === 33) {
-      // '#' or '!' comment in Java .properties
+    const sepIdx = findPropSeparator(logical);
+    if (sepIdx <= 0) {
       continue;
     }
-    const eq = t.indexOf("=");
-    if (eq <= 0) {
-      continue;
-    }
-    const key = t.slice(0, eq).trim();
+    const key = unescapePropValue(logical.slice(0, sepIdx).trim());
     if (key.length > 0) {
-      raw[key] = unescapePropValue(t.slice(eq + 1).trim());
+      raw[key] = unescapePropValue(logical.slice(sepIdx + 1).trim());
     }
   }
 

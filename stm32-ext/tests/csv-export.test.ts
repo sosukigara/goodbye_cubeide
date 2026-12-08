@@ -237,7 +237,7 @@ describe("the exported CSV is byte-identical to the session file", () => {
     expect(readFileSync(dest, "utf8")).toBe(readFileSync(path, "utf8"));
   }, 30_000);
 
-  it("adds the trailing newline a mid-flush last line is missing", async () => {
+  it("trims an incomplete trailing line instead of appending a newline to a partial row", async () => {
     const dir = makeTempDir("stm32ext-csvpart-");
     const path = join(dir, "live.csv");
     // The sidecar flushes per tick, so the host can catch it mid-row.
@@ -245,8 +245,8 @@ describe("the exported CSV is byte-identical to the session file", () => {
     const dest = join(dir, "live.csv.out");
 
     const result = await copyCsvToFile(path, dest);
-    expect(result).toMatchObject({ ok: true, rows: 2 });
-    expect(readFileSync(dest, "utf8")).toBe(`${HEADER}\nt1,0x1,sys.loop_hz,0x2\nt2,0x2,sys.loop_hz,0x3\n`);
+    expect(result).toMatchObject({ ok: true, rows: 1 });
+    expect(readFileSync(dest, "utf8")).toBe(`${HEADER}\nt1,0x1,sys.loop_hz,0x2\n`);
   }, 30_000);
 
   it("counts rows by newline tally, not by splitting the file into lines", async () => {

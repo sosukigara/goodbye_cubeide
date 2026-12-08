@@ -92,7 +92,21 @@ STRUCT_NAME = "DebugGlobal"
 
 RAM_SECTION_PREFIXES = (".data", ".bss", ".ccmram", ".ram", ".sram",
                         ".noinit")
+EXCLUDED_RAM_SECTIONS = (
+    ".init_array",
+    ".fini_array",
+    ".preinit_array",
+    ".got",
+    ".tdata",
+    ".tbss",
+    ".dynamic",
+    ".ctors",
+    ".dtors",
+)
 SHF_WRITE = 0x1
+
+# Cap inline array expansion to avoid OOM/UI freeze on large DMA/heap buffers.
+MAX_INLINE_ARRAY = 64
 
 # DW_AT_encoding is a numeric constant, never a string (spec 1.2).
 DW_ATE_BOOLEAN = 0x02
@@ -100,7 +114,20 @@ DW_ATE_FLOAT = 0x04
 DW_ATE_SIGNED = 0x05
 DW_ATE_SIGNED_CHAR = 0x06
 
+DW_OP_CONST1U = 0x08
+DW_OP_CONST1S = 0x09
+DW_OP_CONST2U = 0x0A
+DW_OP_CONST2S = 0x0B
+DW_OP_CONST4U = 0x0C
+DW_OP_CONST4S = 0x0D
+DW_OP_CONST8U = 0x0E
+DW_OP_CONST8S = 0x0F
+DW_OP_CONSTU = 0x10
+DW_OP_CONSTS = 0x11
+DW_OP_PLUS = 0x22
 DW_OP_PLUS_UCONST = 0x23
+DW_OP_LIT0 = 0x30
+DW_OP_LIT31 = 0x4F
 
 
 def _is_signed_encoding(enc):
@@ -229,15 +256,17 @@ class DwarfModel:
         "_display_cache",
         "_type_info_cache",
         "catalog_variables",
+        "complete_types",
     )
 
-    def __init__(self, root, lookup):
+    def __init__(self, root, lookup, complete_types=None):
         self.root = root
         self._lookup = lookup
         self._peel_cache = {}
         self._display_cache = {}
         self._type_info_cache = {}
         self.catalog_variables = ({}, {})
+        self.complete_types = complete_types if complete_types is not None else {}
 
     def resolve(self, ref):
         if ref is None or not isinstance(ref, int) or isinstance(ref, bool):
@@ -372,11 +401,18 @@ def _leaf_size(node):
 
 def _subrange_count(node):
     if node.get("count") is not None:
-        return max(0, _int(node, "count"))
+        c = _int(node, "count")
+        if c < 0 or c >= 0x7FFFFFFF:
+            return 0
+        return c
     if node.get("upper_bound") is not None:
         ub = _int(node, "upper_bound")
+        if ub < 0 or ub >= 0x7FFFFFFF:
+            return 0
         lb = _int(node, "lower_bound") if node.get("lower_bound") is not None else 0
-        return max(0, ub - lb + 1)
+        if lb < 0 or ub < lb:
+            return 0
+        return ub - lb + 1
     return 0
 
 
@@ -495,6 +531,27 @@ def _type_info(model, declared):
     return _type_info_uncached(model, declared)
 
 
+def _resolve_complete(model, core):
+    """Resolve a forward-declared container DIE (DW_AT_declaration) across CUs."""
+    if core is None or core.get("tag") not in _CONTAINER_TAGS:
+        return core
+    if not core.get("declaration"):
+        return core
+    name = core.get("name")
+    if not name:
+        return core
+    cmap = getattr(model, "complete_types", None)
+    if not cmap:
+        return core
+    hit = cmap.get((core["tag"], name))
+    if hit is None:
+        return core
+    if isinstance(hit, int) and not isinstance(hit, bool):
+        resolved = model.resolve(hit)
+        return resolved if resolved is not None else core
+    return hit
+
+
 def _type_info_uncached(model, declared):
     core = peel(model, declared)
     info = {
@@ -511,6 +568,7 @@ def _type_info_uncached(model, declared):
     tag = core.get("tag")
 
     if tag in _CONTAINER_TAGS:
+        core = _resolve_complete(model, core)
         info["kind"] = "struct"
         info["size"] = _leaf_size(core)
         info["container"] = core
@@ -673,15 +731,28 @@ def _innermost_declared(model, array_node):
 
 
 def _flat_array_children(model, dims, strides, path, off_abs, base, leaves,
-                         ultimate_declared, ultimate_info, seen_containers=None):
+                         ultimate_declared, ultimate_info, seen_containers=None,
+                         budget=None):
     """Children for a flat dimension list; intermediates are array groups."""
     children = []
     base_display = _display_type(model, ultimate_declared)
-    for i in range(dims[0]):
+    limit = dims[0]
+    if len(dims) == 1 and budget is not None:
+        if budget[0] <= 0:
+            return []
+        if limit > budget[0]:
+            limit = budget[0]
+            budget[1] = True
+    for i in range(limit):
+        if budget is not None and budget[0] <= 0:
+            budget[1] = True
+            break
         segment = f"[{i}]"
         elem_path = f"{path}[{i}]"
         elem_off = off_abs + i * strides[0]
         if len(dims) == 1:
+            if budget is not None:
+                budget[0] -= 1
             entry = _node_entry(segment, elem_path, elem_off, base,
                                 ultimate_info)
             if ultimate_info["container"] is not None:
@@ -713,13 +784,14 @@ def _flat_array_children(model, dims, strides, path, off_abs, base, leaves,
             entry["children"] = _flat_array_children(
                 model, remaining, strides[1:], elem_path, elem_off, base,
                 leaves, ultimate_declared, ultimate_info,
-                seen_containers=seen_containers)
+                seen_containers=seen_containers, budget=budget)
             children.append(entry)
     return children
 
 
 def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
-                        seen_containers=None):
+                        seen_containers=None, entry=None,
+                        max_elements=MAX_INLINE_ARRAY):
     """Expand one array DIE into per-element child nodes.
 
     Sibling of _walk_members: the member walker calls here when an array
@@ -727,8 +799,8 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
     members, so the member walker alone would yield nothing). Multi-dim
     arrays nest with the leftmost dimension outermost; a struct element
     recurses back into _walk_members. Zero-length or unbounded arrays yield
-    no children and never raise. Callers keep the array node itself as a
-    group and never append it to leaves.
+    no children and never raise. Arrays exceeding `max_elements` are capped
+    inline and marked with `truncated: True, totalElements: total`.
     """
     dims = _array_dims(model, array_node)
     if not dims or any(d <= 0 for d in dims):
@@ -738,6 +810,7 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
         total *= d
     if total <= 0:
         return []
+    budget = [max_elements, False] if max_elements is not None else None
     elem_declared = model.resolve(array_node.get("type"))
     elem_core = peel(model, elem_declared)
     # Multi-dim plain char array (e.g. char names[3][16]): treat the innermost
@@ -745,6 +818,9 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
     if len(dims) > 1 and _is_char_array_element(elem_core):
         str_len = dims[-1]
         outer_dims = dims[:-1]
+        outer_total = 1
+        for d in outer_dims:
+            outer_total *= d
         str_info = {
             "type": f"char[{str_len}]",
             "size": str_len,
@@ -757,9 +833,14 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
         outer_strides = _array_strides(array_node, dims, {"size": 1})[:-1]
         if any(s <= 0 for s in outer_strides):
             return []
-        return _flat_array_children(
+        kids = _flat_array_children(
             model, outer_dims, outer_strides, path, off_abs, base, leaves,
-            elem_declared, str_info, seen_containers=seen_containers)
+            elem_declared, str_info, seen_containers=seen_containers,
+            budget=budget)
+        if entry is not None and budget is not None and budget[1]:
+            entry["truncated"] = True
+            entry["totalElements"] = outer_total
+        return kids
 
     elem_info = _type_info(model, elem_declared)
     strides = _array_strides(array_node, dims, elem_info)
@@ -771,17 +852,25 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
         inner = elem_info["container"]
         if len(dims) == 1:
             children = []
-            for i in range(dims[0]):
+            limit = dims[0]
+            if budget is not None and limit > budget[0]:
+                limit = budget[0]
+                budget[1] = True
+            for i in range(limit):
                 segment = f"[{i}]"
                 elem_path = f"{path}[{i}]"
                 elem_off = off_abs + i * strides[0]
-                entry = _node_entry(segment, elem_path, elem_off, base,
-                                    elem_info)
-                entry["size"] = strides[0]
-                entry["children"] = _array_elem_entries(
+                child_entry = _node_entry(segment, elem_path, elem_off, base,
+                                          elem_info)
+                child_entry["size"] = strides[0]
+                child_entry["children"] = _array_elem_entries(
                     model, inner, elem_path, elem_off, base, leaves,
-                    seen_containers=seen_containers)
-                children.append(entry)
+                    seen_containers=seen_containers, entry=child_entry,
+                    max_elements=max_elements)
+                children.append(child_entry)
+            if entry is not None and budget is not None and budget[1]:
+                entry["truncated"] = True
+                entry["totalElements"] = total
             return children
         # Flat outer dims on top of a nested inner array: expand the outer
         # prefix flatly, each prefix cell rooting one inner expansion.
@@ -791,18 +880,28 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
 
         def _outer(depth, cur_path, cur_off):
             kids = []
-            for i in range(dims[depth]):
+            lim = dims[depth]
+            if depth == len(dims) - 1 and budget is not None and lim > budget[0]:
+                lim = budget[0]
+                budget[1] = True
+            for i in range(lim):
+                if budget is not None and budget[0] <= 0:
+                    budget[1] = True
+                    break
                 segment = f"[{i}]"
                 elem_path = f"{cur_path}[{i}]"
                 elem_off = cur_off + i * strides[depth]
                 if depth == len(dims) - 1:
-                    entry = _node_entry(segment, elem_path, elem_off, base,
-                                        elem_info)
-                    entry["size"] = strides[depth]
-                    entry["children"] = _array_elem_entries(
+                    if budget is not None:
+                        budget[0] -= 1
+                    child_entry = _node_entry(segment, elem_path, elem_off, base,
+                                              elem_info)
+                    child_entry["size"] = strides[depth]
+                    child_entry["children"] = _array_elem_entries(
                         model, inner, elem_path, elem_off, base, leaves,
-                        seen_containers=seen_containers)
-                    kids.append(entry)
+                        seen_containers=seen_containers, entry=child_entry,
+                        max_elements=max_elements)
+                    kids.append(child_entry)
                 else:
                     tail = dims[depth + 1:] + list(inner_dims)
                     count = 1
@@ -816,16 +915,24 @@ def _array_elem_entries(model, array_node, path, off_abs, base, leaves,
                         "length": count,
                         "enumerators": None,
                     }
-                    entry = _node_entry(segment, elem_path, elem_off, base,
-                                        row_info)
-                    entry["children"] = _outer(depth + 1, elem_path, elem_off)
-                    kids.append(entry)
+                    child_entry = _node_entry(segment, elem_path, elem_off, base,
+                                              row_info)
+                    child_entry["children"] = _outer(depth + 1, elem_path, elem_off)
+                    kids.append(child_entry)
             return kids
 
-        return _outer(0, path, off_abs)
-    return _flat_array_children(model, dims, strides, path, off_abs, base,
+        res = _outer(0, path, off_abs)
+        if entry is not None and budget is not None and budget[1]:
+            entry["truncated"] = True
+            entry["totalElements"] = total
+        return res
+    kids = _flat_array_children(model, dims, strides, path, off_abs, base,
                                 leaves, elem_declared, elem_info,
-                                seen_containers=seen_containers)
+                                seen_containers=seen_containers, budget=budget)
+    if entry is not None and budget is not None and budget[1]:
+        entry["truncated"] = True
+        entry["totalElements"] = total
+    return kids
 
 
 def _member_offset(member):
@@ -835,16 +942,16 @@ def _member_offset(member):
     return None
 
 
-def _bitfield_of(member):
+def _bitfield_of(member, storage_bytes=0):
     """(bit_size, absolute_bit_offset) for a bitfield member, else None.
 
-    Defensive: this firmware has zero bitfields, but the two encodings differ
-    enough to matter. DWARF3+ `DW_AT_data_bit_offset` counts bits from the
-    start of the *struct* and arrives with NO `DW_AT_data_member_location` at
-    all; the older `DW_AT_bit_offset` counts bits from the start of the
-    storage unit and does come with a location. Both are normalized here to
-    bits from the start of the struct, and `visit` re-anchors the read window
-    on the field so the reported width always covers it.
+    DWARF3+ `DW_AT_data_bit_offset` counts LSB-relative bits from the start of
+    the *struct* and arrives with NO `DW_AT_data_member_location`. The older
+    DWARF2/3/4 `DW_AT_bit_offset` counts MSB-relative bits from the high bit of
+    the storage unit (`DW_AT_byte_size`), so on little-endian ARM Cortex-M the
+    LSB-relative bit offset within the storage unit is:
+      lsb_offset = storage_bytes * 8 - dw_bit_offset - bit_size.
+    Both are normalized here to LSB-relative bits from the start of the struct.
     """
     if member.get("bit_size") is None:
         return None
@@ -852,7 +959,13 @@ def _bitfield_of(member):
     if member.get("data_bit_offset") is not None:
         off = _int(member, "data_bit_offset")
     elif member.get("bit_offset") is not None:
-        off = _int(member, "bit_offset") + 8 * (_member_offset(member) or 0)
+        dw_bit_off = _int(member, "bit_offset")
+        unit_bytes = _int(member, "byte_size") or storage_bytes
+        if unit_bytes > 0:
+            lsb_in_unit = unit_bytes * 8 - dw_bit_off - bits
+        else:
+            lsb_in_unit = dw_bit_off
+        off = lsb_in_unit + 8 * (_member_offset(member) or 0)
     else:
         off = 8 * (_member_offset(member) or 0)
     return bits, off
@@ -898,30 +1011,31 @@ def _walk_members(model, node, path, off_abs, base, leaves,
     is_union = node.get("tag") == "DW_TAG_union_type"
 
     # C++ base-class subobjects (DW_TAG_inheritance): walk inherited members
-    # at their base offset before direct members.
+    # at their base offset before direct members. Skip virtual inheritance
+    # (DW_AT_virtuality != 0) or non-constant location expressions safely.
     for child in raw_children:
         if child.get("tag") != "DW_TAG_inheritance":
             continue
-        base_core = peel(model, model.resolve(child.get("type")))
-        if base_core is None or base_core.get("tag") not in _CONTAINER_TAGS:
+        if _int(child, "virtuality") != 0:
             continue
         inh_loc = _member_offset(child)
         if inh_loc is None:
+            if child.get("loc_present"):
+                continue
             inh_loc = 0
+        base_core = _resolve_complete(model, peel(model, model.resolve(child.get("type"))))
+        if base_core is None or base_core.get("tag") not in _CONTAINER_TAGS:
+            continue
         children.extend(_walk_members(
             model, base_core, path, off_abs + inh_loc, base, leaves,
             seen_containers=seen_containers))
 
-    member_idx = 0
     for member in raw_children:
         if member.get("tag") != "DW_TAG_member":
             continue
-        index = member_idx
-        member_idx += 1
         segment = member.get("name")
-        if segment is None:
-            segment = str(index)
-        bits = _bitfield_of(member)
+        info = classify_member(model, member)
+        bits = _bitfield_of(member, storage_bytes=info["size"])
         if bits is not None and bits[0] <= 0:
             # Zero-width alignment bitfield (e.g. `unsigned : 0;`): not readable.
             continue
@@ -930,19 +1044,26 @@ def _walk_members(model, node, path, off_abs, base, leaves,
             # DWARF3+ bitfield: the location lives inside the bit offset.
             loc = bits[1] // 8
         if loc is None and is_union and not member.get("declaration") \
-                and not member.get("external"):
+                and not member.get("external") and not member.get("loc_present"):
             # DWARF omits DW_AT_data_member_location on union members because
             # every non-static union member starts at byte offset 0.
             loc = 0
         if loc is None:
-            continue  # static/external member: not addressable in RAM
+            continue  # static/external/non-constant member: not addressable in RAM
         if bits is not None:
             # Re-anchor the window on the field itself so the reported
             # width always covers every bit of it.
             loc = bits[1] // 8
         child_off = off_abs + loc
+        # C11/C++ anonymous struct/union member: transparently flatten its
+        # members into the enclosing parent so `pkt.lo` resolves directly.
+        if not segment:
+            if info["kind"] == "struct" and info["container"] is not None:
+                children.extend(_walk_members(
+                    model, info["container"], path, child_off, base, leaves,
+                    seen_containers=seen_containers))
+            continue
         child_path = f"{path}.{segment}" if path else segment
-        info = classify_member(model, member)
         entry = _node_entry(segment, child_path, child_off, base, info)
         if bits is not None:
             bit_size, abs_bits = bits
@@ -957,7 +1078,7 @@ def _walk_members(model, node, path, off_abs, base, leaves,
             # out here. The array node stays a group and never joins leaves.
             entry["children"] = _array_elem_entries(
                 model, info["container"], child_path, child_off, base,
-                leaves, seen_containers=seen_containers)
+                leaves, seen_containers=seen_containers, entry=entry)
         elif info["container"] is not None:
             entry["children"] = _walk_members(
                 model, info["container"], child_path, child_off, base, leaves,
@@ -1001,7 +1122,7 @@ def build_tree(model, base, root_name="debug"):
 class _CuIndex:
     """O(log C) CU bisect lookup + shared converted-DIE cache across a DWARF."""
 
-    __slots__ = ("_dwarf", "_cu_entries", "_cu_starts", "by_off")
+    __slots__ = ("_dwarf", "_cu_entries", "_cu_starts", "by_off", "complete_types")
 
     def __init__(self, dwarf):
         self._dwarf = dwarf
@@ -1012,6 +1133,7 @@ class _CuIndex:
         self._cu_entries = entries
         self._cu_starts = [item[0] for item in entries]
         self.by_off = {}
+        self.complete_types = {}
 
     def get_die(self, ref):
         if ref is None or not isinstance(ref, int) or isinstance(ref, bool):
@@ -1055,6 +1177,136 @@ def _die_name(die):
     return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
 
 
+def _read_uleb128(ops, pos):
+    result, shift = 0, 0
+    n = len(ops)
+    while pos < n:
+        byte = ops[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not (byte & 0x80):
+            return result, pos
+    return None, pos
+
+
+def _read_sleb128(ops, pos):
+    result, shift = 0, 0
+    n = len(ops)
+    byte = 0
+    while pos < n:
+        byte = ops[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not (byte & 0x80):
+            if byte & 0x40:
+                result |= -(1 << shift)
+            return result, pos
+    return None, pos
+
+
+def _eval_member_loc_bytes(ops):
+    """Evaluate a constant DW_AT_data_member_location expression; None if dynamic."""
+    stack = [0]
+    pos = 0
+    n = len(ops)
+    while pos < n:
+        op = ops[pos]
+        pos += 1
+        if op == DW_OP_PLUS_UCONST:
+            val, pos = _read_uleb128(ops, pos)
+            if val is None or not stack:
+                return None
+            stack[-1] += val
+        elif op == DW_OP_CONSTU:
+            val, pos = _read_uleb128(ops, pos)
+            if val is None:
+                return None
+            stack.append(val)
+        elif op == DW_OP_CONSTS:
+            val, pos = _read_sleb128(ops, pos)
+            if val is None:
+                return None
+            stack.append(val)
+        elif DW_OP_LIT0 <= op <= DW_OP_LIT31:
+            stack.append(op - DW_OP_LIT0)
+        elif op == DW_OP_PLUS:
+            if len(stack) < 2:
+                return None
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a + b)
+        elif op in (DW_OP_CONST1U, DW_OP_CONST1S):
+            if pos + 1 > n:
+                return None
+            val = ops[pos]
+            pos += 1
+            if op == DW_OP_CONST1S and val >= 0x80:
+                val -= 0x100
+            stack.append(val)
+        elif op in (DW_OP_CONST2U, DW_OP_CONST2S):
+            if pos + 2 > n:
+                return None
+            val = int.from_bytes(bytes(ops[pos:pos + 2]), "little",
+                                 signed=(op == DW_OP_CONST2S))
+            pos += 2
+            stack.append(val)
+        elif op in (DW_OP_CONST4U, DW_OP_CONST4S):
+            if pos + 4 > n:
+                return None
+            val = int.from_bytes(bytes(ops[pos:pos + 4]), "little",
+                                 signed=(op == DW_OP_CONST4S))
+            pos += 4
+            stack.append(val)
+        elif op in (DW_OP_CONST8U, DW_OP_CONST8S):
+            if pos + 8 > n:
+                return None
+            val = int.from_bytes(bytes(ops[pos:pos + 8]), "little",
+                                 signed=(op == DW_OP_CONST8S))
+            pos += 8
+            stack.append(val)
+        else:
+            # Non-constant / virtual-base expression (e.g. DW_OP_deref): refuse.
+            return None
+    if not stack or stack[-1] < 0:
+        return None
+    return stack[-1]
+
+
+def _eval_member_loc_ops(ops):
+    """Evaluate decoded pyelftools DWARFExprOp objects; None if dynamic."""
+    stack = [0]
+    for op in ops:
+        name = op.opcode_name
+        args = op.args or ()
+        if name == "DW_OP_plus_uconst":
+            if not stack or not args:
+                return None
+            stack[-1] += int(args[0])
+        elif name in ("DW_OP_constu", "DW_OP_consts",
+                      "DW_OP_const1u", "DW_OP_const1s",
+                      "DW_OP_const2u", "DW_OP_const2s",
+                      "DW_OP_const4u", "DW_OP_const4s",
+                      "DW_OP_const8u", "DW_OP_const8s"):
+            if not args:
+                return None
+            stack.append(int(args[0]))
+        elif name.startswith("DW_OP_lit") and name[9:].isdigit():
+            stack.append(int(name[9:]))
+        elif name == "DW_OP_plus":
+            if len(stack) < 2:
+                return None
+            b = stack.pop()
+            a = stack.pop()
+            stack.append(a + b)
+        else:
+            return None
+    if not stack or stack[-1] < 0:
+        return None
+    return stack[-1]
+
+
 def _member_loc_from_attr(a):
     if a is None:
         return None
@@ -1065,26 +1317,12 @@ def _member_loc_from_attr(a):
         return v
     if not hasattr(v, "__iter__"):
         return None
-    # DW_OP_plus_uconst arrives either as a raw block (DW_FORM_block*,
-    # pyelftools hands back a byte list) or as decoded op objects,
-    # depending on version and producer. Opcode 0x23, then ULEB128.
     ops = list(v)
     if not ops:
         return None
     if hasattr(ops[0], "opcode_name"):
-        for op in ops:
-            if op.opcode_name == "DW_OP_plus_uconst":
-                return op.args[0] if op.args else 0
-        return 0
-    if ops[0] != DW_OP_PLUS_UCONST:
-        return 0
-    result, shift = 0, 0
-    for byte in ops[1:]:
-        result |= (byte & 0x7F) << shift
-        shift += 7
-        if not byte & 0x80:
-            break
-    return result
+        return _eval_member_loc_ops(ops)
+    return _eval_member_loc_bytes(ops)
 
 
 def _member_loc(die):
@@ -1140,10 +1378,12 @@ def _py_node(die):
     a_name = get("DW_AT_name")
     a_decl = get("DW_AT_declaration")
     a_ext = get("DW_AT_external")
+    a_loc = get("DW_AT_data_member_location")
     return {
         "tag": die.tag,
         "name": _decode_str(a_name.value) if a_name is not None else None,
-        "loc": _member_loc_from_attr(get("DW_AT_data_member_location")),
+        "loc": _member_loc_from_attr(a_loc),
+        "loc_present": a_loc is not None,
         "byte_size": _int_from_attr(get("DW_AT_byte_size")),
         "encoding": _int_from_attr(get("DW_AT_encoding")),
         "bit_size": _int_from_attr(get("DW_AT_bit_size")),
@@ -1153,6 +1393,7 @@ def _py_node(die):
         "lower_bound": _int_from_attr(get("DW_AT_lower_bound")),
         "count": _int_from_attr(get("DW_AT_count")),
         "const_value": _int_from_attr(get("DW_AT_const_value")),
+        "virtuality": _int_from_attr(get("DW_AT_virtuality")) or 0,
         "declaration": bool(a_decl.value) if a_decl is not None else False,
         "external": bool(a_ext.value) if a_ext is not None else False,
         "specification": _ref_from_attr(die, get("DW_AT_specification")),
@@ -1252,11 +1493,15 @@ def _py_root_from_debug_variable(dwarf, collect=False, struct_name=STRUCT_NAME,
     for _start, _end, cu in cu_index._cu_entries:
         for die in cu.iter_DIEs():
             tag = die.tag
-            if tag in _STRUCT_FALLBACK_TAGS:
-                if struct_fallback is None and found_rank < 3:
-                    if _die_name(die) == struct_name:
-                        a_decl = die.attributes.get("DW_AT_declaration")
-                        if a_decl is not None and a_decl.value:
+            if tag in _CONTAINER_TAGS:
+                cname = _die_name(die)
+                a_decl = die.attributes.get("DW_AT_declaration")
+                is_decl = a_decl is not None and bool(a_decl.value)
+                if cname and not is_decl:
+                    cu_index.complete_types.setdefault((tag, cname), die.offset)
+                if tag in _STRUCT_FALLBACK_TAGS and struct_fallback is None and found_rank < 3:
+                    if cname == struct_name:
+                        if is_decl:
                             if struct_fallback_decl is None:
                                 struct_fallback_decl = die
                         else:
@@ -1323,7 +1568,8 @@ def _model_from_root_die(root_die, actual, struct_name, dwarf,
         raise MissingDebug(_no_root_message(actual, struct_name))
     if cu_index is None:
         cu_index = _CuIndex(dwarf)
-    return DwarfModel(_py_convert(root_die, cu_index.by_off), cu_index.lookup)
+    return DwarfModel(_py_convert(root_die, cu_index.by_off), cu_index.lookup,
+                      complete_types=cu_index.complete_types)
 
 
 def pyelftools_model(elffile, struct_name=STRUCT_NAME):
@@ -1399,10 +1645,12 @@ def pyelftools_backend(elf, struct_name=STRUCT_NAME, want_catalog=False,
                         dwarf, collect=True, struct_name=struct_name,
                         cu_index=cu_index)
                 by_linkage, by_name = _index_catalog_variables(variables)
-                cat_model = DwarfModel(None, cu_index.lookup)
+                cat_model = DwarfModel(None, cu_index.lookup,
+                                       complete_types=cu_index.complete_types)
+                skip_names = {"debug"} if base is not None else None
                 roots, flats, skipped = build_catalog(
                     cat_model, by_linkage, by_name,
-                    _py_candidates(elffile), prefix)
+                    _py_candidates(elffile), prefix, skip_names=skip_names)
                 catalog = {"roots": roots, "flats": flats,
                            "skipped": skipped}
                 if base is None:
@@ -1458,6 +1706,7 @@ _INT_ATTRS = frozenset((
     "lower_bound",
     "count",
     "const_value",
+    "virtuality",
 ))
 
 _READELF_KEEP_ATTRS = _INT_ATTRS | frozenset((
@@ -1490,6 +1739,10 @@ _READELF_KEEP_TAGS = (
 )
 
 
+_EXPR_PARENS_RE = re.compile(r"\(([^)]+)\)")
+_OP_TOKEN_RE = re.compile(r"(DW_OP_\w+)(?:\s*:\s*(-?0[xX][0-9a-fA-F]+|-?\d+))?")
+
+
 def _parse_int(text):
     """readelf prints `5\\t(signed)` / `0x10` / `DW_OP_plus_uconst: 4`."""
     text = text.strip()
@@ -1501,6 +1754,56 @@ def _parse_int(text):
         return None
     token = m.group(1)
     return int(token, 16) if ("x" in token or "X" in token) else int(token, 10)
+
+
+def _parse_member_loc(text):
+    """Parse readelf DW_AT_data_member_location without mistaking block length for offset."""
+    s = text.strip()
+    if not s:
+        return None
+    if "byte block:" in s or "DW_OP_" in s:
+        pm = _EXPR_PARENS_RE.search(s)
+        expr = pm.group(1) if pm else s
+        parts = [p.strip() for p in expr.split(";") if p.strip()]
+        if not parts:
+            return None
+        stack = [0]
+        for part in parts:
+            om = _OP_TOKEN_RE.match(part)
+            if not om:
+                return None
+            op_name = om.group(1)
+            arg_str = om.group(2)
+            arg = (int(arg_str, 16) if ("x" in arg_str or "X" in arg_str) else int(arg_str, 10)) if arg_str is not None else None
+            if op_name == "DW_OP_plus_uconst":
+                if arg is None or not stack:
+                    return None
+                stack[-1] += arg
+            elif op_name in ("DW_OP_constu", "DW_OP_consts",
+                             "DW_OP_const1u", "DW_OP_const1s",
+                             "DW_OP_const2u", "DW_OP_const2s",
+                             "DW_OP_const4u", "DW_OP_const4s",
+                             "DW_OP_const8u", "DW_OP_const8s"):
+                if arg is None:
+                    return None
+                stack.append(arg)
+            elif op_name.startswith("DW_OP_lit") and op_name[9:].isdigit():
+                stack.append(int(op_name[9:]))
+            elif op_name == "DW_OP_plus":
+                if len(stack) < 2:
+                    return None
+                b = stack.pop()
+                a = stack.pop()
+                stack.append(a + b)
+            else:
+                return None
+        return stack[-1] if (stack and stack[-1] >= 0) else None
+    m = _LEADING_INT_RE.match(s)
+    if not m:
+        return None
+    token = m.group(1)
+    val = int(token, 16) if ("x" in token or "X" in token) else int(token, 10)
+    return val if val >= 0 else None
 
 
 def _parse_flag(text):
@@ -1567,6 +1870,7 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
                         "name": None,
                         "type": None,
                         "loc": None,
+                        "loc_present": False,
                         "linkage": None,
                         "byte_size": None,
                         "encoding": None,
@@ -1577,6 +1881,7 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
                         "lower_bound": None,
                         "count": None,
                         "const_value": None,
+                        "virtuality": 0,
                         "declaration": False,
                         "external": False,
                         "specification": None,
@@ -1621,12 +1926,14 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
                     if rm:
                         current["type"] = int(rm.group(1), 16)
             elif key == "data_member_location":
-                if current["loc"] is None:
-                    parsed = _parse_int(value)
-                    current["loc"] = 0 if parsed is None else parsed
+                if not current["loc_present"]:
+                    current["loc_present"] = True
+                    current["loc"] = _parse_member_loc(value)
             elif key in int_attrs:
-                if current[key] is None:
-                    current[key] = _parse_int(value)
+                if current[key] is None or (key == "virtuality" and current[key] == 0):
+                    parsed_int = _parse_int(value)
+                    if parsed_int is not None:
+                        current[key] = parsed_int
             elif key == "declaration":
                 current["declaration"] = _parse_flag(value)
             elif key == "external":
@@ -1667,7 +1974,12 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
     if root is None and not allow_missing:
         raise MissingDebug(_no_root_message(actual, struct_name))
 
-    model = DwarfModel(root, lookup)
+    complete_types = {}
+    for n in nodes:
+        if n["tag"] in _CONTAINER_TAGS and not n["declaration"] and n["name"]:
+            complete_types.setdefault((n["tag"], n["name"]), n)
+
+    model = DwarfModel(root, lookup, complete_types=complete_types)
     variables = []
     for n in nodes:
         if n["tag"] != "DW_TAG_variable":
@@ -1683,7 +1995,7 @@ def readelf_die_model(elf, prefix, struct_name=STRUCT_NAME,
 # ---------------------------------------------------------------------------
 
 
-_CACHE_SCHEMA_VERSION = 2
+_CACHE_SCHEMA_VERSION = 3
 _CACHE_MAX_ENTRIES = 64
 
 
@@ -1730,8 +2042,12 @@ def _cache_path(elf, prefix, struct_name, want_catalog):
     except OSError:
         return None
     backend_tag = "pyelftools" if _pyelftools_available() else "fallback"
+    try:
+        script_mtime_ns = os.stat(os.path.abspath(__file__)).st_mtime_ns
+    except OSError:
+        script_mtime_ns = 0
     key_src = (
-        f"v{_CACHE_SCHEMA_VERSION}|{fp}|{os.path.realpath(elf)}|"
+        f"v{_CACHE_SCHEMA_VERSION}|{script_mtime_ns}|{fp}|{os.path.realpath(elf)}|"
         f"{prefix}|{struct_name}|{int(bool(want_catalog))}|{backend_tag}"
     )
     key = hashlib.blake2b(key_src.encode("utf-8"), digest_size=16).hexdigest()
@@ -1853,7 +2169,7 @@ def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
         # Single `readelf -W -S` call serves both has_debug_info and --catalog.
         secs = _readelf_sections(elf, prefix)
         if secs is not None:
-            has_di = any(name == ".debug_info" for name, _flags in secs.values())
+            has_di = any(sec[0] == ".debug_info" for sec in secs.values())
         else:
             has_di = has_debug_info(elf, prefix)
         if not has_sym and not has_di:
@@ -1895,7 +2211,8 @@ def _resolve_uncached(elf, prefix="arm-none-eabi-", struct_name=STRUCT_NAME,
             model = None
         catalog = None
         if want_catalog and model is not None:
-            catalog = _catalog_from_readelf(elf, prefix, model, secs=secs)
+            catalog = _catalog_from_readelf(elf, prefix, model, secs=secs,
+                                            skip_names={"debug"})
 
     tree, leaves = (None, [])
     if model is not None:
@@ -1945,8 +2262,14 @@ def index_of(leaves):
 # ---------------------------------------------------------------------------
 
 
-def _is_ram_section(writable, name):
-    return writable or name.startswith(RAM_SECTION_PREFIXES)
+def _is_ram_section(writable, name, sec_type=None):
+    if sec_type is not None and sec_type not in ("SHT_PROGBITS", "SHT_NOBITS",
+                                                 "PROGBITS", "NOBITS"):
+        return False
+    for excl in EXCLUDED_RAM_SECTIONS:
+        if name == excl or name.startswith(excl + "."):
+            return False
+    return bool(writable) or name.startswith(RAM_SECTION_PREFIXES)
 
 
 def _py_candidates(elffile):
@@ -1957,7 +2280,8 @@ def _py_candidates(elffile):
     # Precompute RAM section indices once (O(1) per symbol instead of repeated get_section).
     ram_shndxs = set()
     for idx, sec in enumerate(elffile.iter_sections()):
-        if _is_ram_section(sec["sh_flags"] & SHF_WRITE, sec.name):
+        if _is_ram_section(sec["sh_flags"] & SHF_WRITE, sec.name,
+                           sec_type=sec["sh_type"]):
             ram_shndxs.add(idx)
     if not ram_shndxs:
         return []
@@ -2046,23 +2370,28 @@ def _catalog_root(model, type_ref, addr, sym_name, display):
         # walker. Struct globals still go through _walk_members, which fans
         # out any arrays nested inside them.
         entry["children"] = _array_elem_entries(
-            model, info["container"], sym_name, 0, addr, leaves)
+            model, info["container"], sym_name, 0, addr, leaves, entry=entry)
     elif info["container"] is not None:
         entry["children"] = _walk_members(model, info["container"], sym_name,
                                           0, addr, leaves)
     else:
         entry["children"] = []
     entry["display"] = display
-    return entry, [_leaf_entry(sym_name, 0, entry)] + leaves
+    if info["container"] is None:
+        return entry, [_leaf_entry(sym_name, 0, entry)]
+    return entry, leaves
 
 
-def build_catalog(model, by_linkage, by_name, candidates, prefix):
+def build_catalog(model, by_linkage, by_name, candidates, prefix,
+                  skip_names=None):
     """Roots, flat path entries and skip count for the catalog candidates."""
     displays = _demangle_map([n for n, _, _ in candidates], prefix)
     roots = []
     flats = []
     skipped = 0
     for sym_name, addr, _size in candidates:
+        if skip_names and sym_name in skip_names:
+            continue
         hit = by_linkage.get(sym_name)
         if hit is None:
             hit = by_name.get(sym_name)
@@ -2085,7 +2414,7 @@ def build_catalog(model, by_linkage, by_name, candidates, prefix):
 
 
 _SECTION_RE = re.compile(
-    r"\s*\[\s*(\d+)\]\s*(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+"
+    r"\s*\[\s*(\d+)\]\s*(\S+)\s+(\S+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+"
     r"[0-9a-fA-F]+\s+\S+\s*([A-Za-z]*)")
 _SYMTAB_RE = re.compile(
     r"^\s*\d+:\s*([0-9a-fA-F]+)\s+(0[xX][0-9a-fA-F]+|\d+)\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+"
@@ -2100,7 +2429,7 @@ def _readelf_sections(elf, prefix):
     for line in p.stdout.splitlines():
         m = _SECTION_RE.match(line)
         if m:
-            secs[int(m.group(1))] = (m.group(2), m.group(3) or "")
+            secs[int(m.group(1))] = (m.group(2), m.group(4) or "", m.group(3))
     return secs
 
 
@@ -2128,19 +2457,20 @@ def _readelf_candidates(elf, prefix, secs=None):
         sec = secs.get(int(ndx))
         if sec is None:
             continue
-        if not _is_ram_section("W" in sec[1], sec[0]):
+        sec_type = sec[2] if len(sec) > 2 else None
+        if not _is_ram_section("W" in sec[1], sec[0], sec_type=sec_type):
             continue
         out.append((name, int(m.group(1), 16), size))
     return out
 
 
-def _catalog_from_readelf(elf, prefix, model, secs=None):
+def _catalog_from_readelf(elf, prefix, model, secs=None, skip_names=None):
     cands = _readelf_candidates(elf, prefix, secs=secs)
     if cands is None:
         return {"roots": [], "flats": [], "skipped": 0}
     by_linkage, by_name = getattr(model, "catalog_variables", ({}, {}))
     roots, flats, skipped = build_catalog(model, by_linkage, by_name,
-                                          cands, prefix)
+                                          cands, prefix, skip_names=skip_names)
     return {"roots": roots, "flats": flats, "skipped": skipped}
 
 
