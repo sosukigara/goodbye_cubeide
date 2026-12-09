@@ -382,11 +382,122 @@ describe("STM32 Studio Live Expressions struct tree & Oscilloscope", () => {
     vcell.fire("click");
     expect(vcell.textContent).toContain("0b");
 
-    // Group remove expands watched descendants
-    const delBtn = w.varRow("motor.pid")!.children[3]!.children[1]!;
+    // Group remove expands watched descendants (col 4 = Ops after adding Address col 2)
+    const delBtn = w.varRow("motor.pid")!.children[4]!.children[1]!;
     delBtn.fire("click");
     expect(w.posted).toContainEqual({ kind: "var-remove", name: "motor.pid.kp" });
     expect(w.posted).toContainEqual({ kind: "var-remove", name: "motor.pid.ki" });
+  });
+
+  it("provides DWARF predictive autocomplete for globals, structs, and pointers, and validates MCU addresses", () => {
+    const w = bootWb({ ...DEFAULT_SEED, watched: [] });
+    w.post({
+      kind: "live-types",
+      tree: {
+        name: "motor",
+        type: "MotorCtrl",
+        kind: "struct",
+        address: "0x20000100",
+        children: [
+          {
+            name: "pid",
+            type: "Pid",
+            kind: "struct",
+            address: "0x20000100",
+            children: [
+              { name: "kp", type: "float", kind: "float", address: "0x20000100" },
+              { name: "ki", type: "float", kind: "float", address: "0x20000104" },
+            ],
+          },
+          { name: "bad_ptr", type: "uint32_t", kind: "scalar", address: "0x00000000" },
+        ],
+      },
+      index: {
+        "motor.pid.kp": { size: 4, kind: "float", signed: true, type: "float" },
+        "motor.pid.ki": { size: 4, kind: "float", signed: true, type: "float" },
+        "motor.bad_ptr": { size: 4, kind: "scalar", signed: false, type: "uint32_t" },
+      },
+    });
+
+    // Address column validates MCU range
+    expect(w.varRow("motor.pid.kp")?.children[2]?.textContent).toBe("0x20000100");
+    expect(w.varRow("motor.bad_ptr")?.children[2]?.textContent).toBe("<invalid ptr>");
+
+    // Predictive autocomplete on bare prefix -> Tab chains into struct members
+    const picker = w.el("wb-var-picker");
+    const ac = w.el("wb-ac-list");
+    picker.value = "mot";
+    picker.fire("input");
+    expect(ac.getAttribute("data-open")).toBe("1");
+    expect(ac.children[0]?.textContent).toContain("motor");
+
+    picker.fire("keydown", { key: "Tab" });
+    expect(picker.value).toBe("motor.");
+    expect(ac.getAttribute("data-open")).toBe("1");
+    expect(ac.children.some((c) => c.textContent.includes("motor.pid"))).toBe(true);
+
+    // Pointer arrow syntax normalizes cleanly on Enter
+    picker.value = "motor->pid";
+    picker.fire("input");
+    picker.fire("keydown", { key: "Enter" });
+    expect(w.posted).toContainEqual({ kind: "var-add", name: "motor.pid.kp" });
+    expect(w.posted).toContainEqual({ kind: "var-add", name: "motor.pid.ki" });
+  });
+
+  it("records graph + all live variables at configurable record/display rates (default 100Hz), replays on stop, and exports CSV", () => {
+    const w = bootWb();
+    w.post({
+      kind: "live-types",
+      index: {
+        "motor.pid.kp": { size: 4, kind: "scalar", signed: true, type: "int32_t" },
+        "motor.pid.ki": { size: 4, kind: "scalar", signed: true, type: "int32_t" },
+      },
+    });
+
+    // Default rates are 100 Hz each
+    expect(w.el("wb-rec-rate").value).toBe("100");
+    expect(w.el("wb-disp-rate").value).toBe("100");
+
+    // Changing recording rate notifies host; changing display rate stays local
+    w.el("wb-rec-rate").value = "200";
+    w.el("wb-rec-rate").fire("change");
+    expect(w.posted).toContainEqual({ kind: "live-set-rate", hz: 200 });
+
+    w.el("wb-disp-rate").value = "30";
+    w.el("wb-disp-rate").fire("change");
+
+    // Start recording, push live samples (both plotted kp and non-plotted ki)
+    w.el("wb-rec-toggle").fire("click");
+    expect(w.el("wb-rec-toggle").getAttribute("aria-pressed")).toBe("true");
+
+    w.post({
+      kind: "live-sample",
+      samples: [
+        { name: "motor.pid.kp", value: "0x0000000a", address: "0x20000100" },
+        { name: "motor.pid.ki", value: "0x00000014", address: "0x20000104" },
+      ],
+    });
+    w.post({
+      kind: "live-sample",
+      samples: [
+        { name: "motor.pid.kp", value: "0x0000001e", address: "0x20000100" },
+        { name: "motor.pid.ki", value: "0x00000028", address: "0x20000104" },
+      ],
+    });
+
+    // Stop recording -> auto-switches to REPLAY mode
+    w.el("wb-rec-toggle").fire("click");
+    expect(w.el("wb-rec-toggle").getAttribute("aria-pressed")).toBe("false");
+    expect(w.el("wb-replay-bar").getAttribute("data-active")).toBe("1");
+    expect(w.el("wb-replay-readout").textContent).toContain("motor.pid.kp=30");
+    expect(w.el("wb-replay-readout").textContent).toContain("motor.pid.ki=40");
+
+    // Export recorded CSV
+    w.el("wb-rec-export-csv").fire("click");
+    const csvMsg = w.posted.find((m) => (m as { kind?: string }).kind === "rec-export-csv") as { csv?: string } | undefined;
+    expect(csvMsg?.csv).toContain("t_ms,motor.pid.kp,motor.pid.ki");
+    expect(csvMsg?.csv).toContain(",10,20");
+    expect(csvMsg?.csv).toContain(",30,40");
   });
 
   it("handles oscilloscope controls (CSV, legend remove, Freeze, Y-Lock)", () => {

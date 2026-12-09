@@ -72,13 +72,20 @@ describe("the graph panel is actually mounted", () => {
   });
 });
 
-describe("the panel inventory stays at six", () => {
-  it("exactly one webview view is contributed", () => {
-    const views = (pkg.contributes as unknown as {
-      views: Record<string, { id: string; type: string }[]>;
-    }).views;
-    const all = Object.values(views).flat();
-    expect(all).toHaveLength(1);
-    expect(all[0]?.type).toBe("webview");
+describe("dedicated STM32 Studio replaces the left sidebar", () => {
+  it("contributes zero left-sidebar views or activitybar containers", () => {
+    const c = pkg.contributes as unknown as {
+      viewsContainers?: Record<string, unknown>;
+      views?: Record<string, unknown>;
+      menus?: Record<string, { command: string }[]>;
+    };
+    expect(c.viewsContainers).toBeUndefined();
+    expect(c.views).toBeUndefined();
+    expect(c.menus?.["editor/title"]?.some((m) => m.command === "stm32ext.openWorkbench")).toBe(true);
+  });
+
+  it("wires stm32ext.openWorkbench to openWorkbenchPanel without registering a sidebar view", () => {
+    expect(extensionSource).toContain("openWorkbenchPanel");
+    expect(extensionSource).not.toContain("registerWebviewViewProvider(SIDEBAR_VIEW_ID");
   });
 });

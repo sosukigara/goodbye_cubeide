@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import { DEFAULT_CLI, resolveCliPath, runFlash, type FlashSettings } from "./flash/backend";
-import { parseSidebarMessage, renderSidebar, SIDEBAR_VIEW_ID, type SidebarState } from "./panels/sidebar";
+import { parseSidebarMessage, renderSidebar, type SidebarState } from "./panels/sidebar";
+import { parseRecordedCsv } from "./live/recorder";
 import {
   mountWorkbenchPanel,
   pushWorkbenchMessage,
@@ -3411,16 +3412,11 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   context.subscriptions.push(new vscode.Disposable(() => { watchBatcher.dispose(); }));
   graphPanel.setWatchHandler((name, add) => { watchBatcher.push(name, add); });
-  context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider(SIDEBAR_VIEW_ID, sidebar, {
-      webviewOptions: { retainContextWhenHidden: true },
-    }),
-  );
-  // Always-accessible status bar controls for one-click Studio Workbench, Build, Build & Flash, and Live Variables.
+  // Always-accessible status bar controls for one-click dedicated STM32 Studio, Build, Build & Flash, and Live Variables.
   if (typeof vscode.window.createStatusBarItem === "function") {
     const sbStudio = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 103);
     sbStudio.text = "$(circuit-board) STM32 Studio";
-    sbStudio.tooltip = "STM32: Open STM32 Studio Full-Width Workbench [Ctrl+Alt+S]";
+    sbStudio.tooltip = "STM32: Open Dedicated STM32 Studio Panel [Ctrl+Alt+S]";
     sbStudio.command = "stm32ext.openWorkbench";
     sbStudio.show();
     const sbBuild = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
@@ -3440,8 +3436,6 @@ export function activate(context: vscode.ExtensionContext): void {
     sbLive.show();
     context.subscriptions.push(sbStudio, sbBuild, sbFlash, sbLive);
   }
-  const openSidebar = (): Thenable<void> =>
-    vscode.commands.executeCommand(`${SIDEBAR_VIEW_ID}.focus`);
   /**
    * The graph is a real editor-area panel (D1), not a seventh sidebar section.
    * It used to be routed to `openSidebar()` like every other show* command,
@@ -3636,12 +3630,15 @@ export function activate(context: vscode.ExtensionContext): void {
     workbenchWebviewPanel = panel;
     const base = sidebar.currentSidebarState();
     const bSnap = buildPanel.snapshot();
+    const displayRateHz = vscode.workspace.getConfiguration("stm32ext").get<number>("displayRateHz", 100);
     const seed: WorkbenchSeed = {
       ...base,
+      displayRateHz,
       ...(bSnap.failureCause === undefined ? {} : { failureCause: bSnap.failureCause }),
     };
     mountWorkbenchPanel(panel.webview, seed);
     buildPanel.setPostTarget(panel.webview);
+    livePanel.addTypeTarget(panel.webview);
     livePanel.replayTo(panel.webview);
     const msgDisp = panel.webview.onDidReceiveMessage((raw: unknown) => {
       if (typeof raw !== "object" || raw === null) return;
@@ -3675,6 +3672,50 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         return;
       }
+      if (kind === "graph-popout") {
+        openGraphPanel();
+        return;
+      }
+      if (kind === "live-set-rate" && typeof r["hz"] === "number" && Number.isFinite(r["hz"]) && r["hz"] > 0) {
+        const hz = Math.max(1, Math.min(500, Math.round(r["hz"])));
+        void vscode.workspace.getConfiguration("stm32ext").update("pollHz", hz, vscode.ConfigurationTarget.Workspace);
+        return;
+      }
+      if (kind === "rec-export-csv" && typeof r["csv"] === "string") {
+        const suggested = typeof r["suggestedName"] === "string" ? r["suggestedName"] : "stm32-recording.csv";
+        const baseUri = exportDirUri();
+        const defaultUri = baseUri ? vscode.Uri.joinPath(baseUri, suggested) : undefined;
+        void vscode.window.showSaveDialog({
+          ...(defaultUri === undefined ? {} : { defaultUri }),
+          filters: { CSV: ["csv"] },
+          saveLabel: "録画CSVを保存",
+        }).then((uri) => {
+          if (uri !== undefined) {
+            writeFileSync(uri.fsPath, r["csv"] as string, "utf8");
+            void vscode.window.showInformationMessage(`STM32 Studio: 録画データを保存しました (${basename(uri.fsPath)})`);
+          }
+        });
+        return;
+      }
+      if (kind === "rec-import-csv") {
+        const baseUri = exportDirUri();
+        void vscode.window.showOpenDialog({
+          ...(baseUri === undefined ? {} : { defaultUri: baseUri }),
+          canSelectMany: false,
+          filters: { CSV: ["csv"] },
+          openLabel: "録画CSVを読み込む",
+        }).then((uris) => {
+          const uri = uris?.[0];
+          if (uri === undefined) return;
+          try {
+            const parsed = parseRecordedCsv(readFileSync(uri.fsPath, "utf8"));
+            pushWorkbenchMessage({ kind: "rec-loaded-csv", columns: parsed.columns, frames: parsed.frames });
+          } catch (err) {
+            void vscode.window.showErrorMessage(`STM32 Studio: CSV 読み込みエラー: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        });
+        return;
+      }
       if (kind === "graph-download-csv") {
         void vscode.commands.executeCommand("stm32ext.showGraph");
         return;
@@ -3698,6 +3739,7 @@ export function activate(context: vscode.ExtensionContext): void {
       disposeDisp.dispose();
       unmountWorkbenchPanel(panel.webview);
       buildPanel.removePostTarget(panel.webview);
+      livePanel.removeTypeTarget(panel.webview);
       if (workbenchWebviewPanel === panel) {
         workbenchWebviewPanel = undefined;
       }
@@ -3737,7 +3779,13 @@ export function activate(context: vscode.ExtensionContext): void {
     "stm32ext.showProject", "stm32ext.showFlash",
     "stm32ext.showLog",
   ]) {
-    context.subscriptions.push(vscode.commands.registerCommand(cmd, () => { void openSidebar(); }));
+    context.subscriptions.push(vscode.commands.registerCommand(cmd, () => { openWorkbenchPanel(); }));
+  }
+  if (
+    vscode.workspace.getConfiguration("stm32ext").get<boolean>("openStudioOnStartup", false)
+    && currentProjects().length > 0
+  ) {
+    openWorkbenchPanel();
   }
   context.subscriptions.push(
     vscode.commands.registerCommand("stm32ext.showBuild", () => { openBuildPanel(); }),

@@ -19,7 +19,10 @@
   "cfg.probe.desc": "Recorded debug probe type. Both pyOCD and CubeProgrammer auto-select the connected probe; this setting is kept for configuration validation.",
   "cfg.interface.desc": "Debug interface protocol (SWD or JTAG). Default: SWD.",
   "cfg.resetMode.desc": "Reset strategy for pyOCD flashing. 'connect-under-reset' passes --connect under-reset; 'none' passes --no-reset. CubeProgrammer always uses -rst.",
-  "cfg.pollHz.desc": "Live variable polling rate in Hz (1-200). Default: 100 Hz.",
+  "cfg.pollHz.desc": "Live variable polling / recording rate in Hz (1-500). Default: 100 Hz.",
+  "cfg.displayRateHz.desc": "STM32 Studio oscilloscope and variable table display refresh rate in Hz (1-240). Default: 100 Hz.",
+  "cfg.openStudioOnStartup": "Open STM32 Studio automatically when an STM32 workspace opens.",
+  "cfg.openStudioOnStartup.desc": "Automatically open the dedicated STM32 Studio panel when an STM32 workspace is detected.",
   "cfg.uiFontPx.desc": "Base font size (px) for the STM32 sidebar (12-16). Updates dynamically when changed.",
   "cfg.autoSetup.desc": "Automatically provision missing Python tools (ninja, pyocd, pyelftools) inside an isolated extension-managed venv on startup without touching system Python. arm-none-eabi-gcc and python3 remain manual."
 }

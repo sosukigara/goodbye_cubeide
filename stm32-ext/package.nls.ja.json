@@ -19,7 +19,9 @@
   "cfg.probe.desc": "記録用のプローブ種別。書き込み経路 (pyocd / CubeProgrammer) はどちらも接続中のプローブを自動選択するため、この値はコマンドラインに入りません。設定が空だと操作を止める検査の対象です。",
   "cfg.interface.desc": "デバッグインターフェース (SWD / JTAG)。既定値は SWD。",
   "cfg.resetMode.desc": "pyOCD 経路のリセット戦略。connect-under-reset は --connect under-reset、none は --no-reset になります。CubeProgrammer 経路は常に -rst で、この設定は効きません。",
-  "cfg.pollHz.desc": "Live 監視のポーリング周波数 (Hz, 1〜200)。既定値は 100Hz。",
+  "cfg.pollHz.desc": "Live 監視・録画のポーリング周波数 (Hz, 1〜500)。既定値は 100Hz。",
+  "cfg.displayRateHz.desc": "STM32 Studio のグラフおよび変数表示の更新レート (Hz, 1〜240)。既定値は 100Hz。",
+  "cfg.openStudioOnStartup.desc": "STM32 プロジェクトを含むワークスペースを開いたときに、専用の STM32 Studio パネルを自動で開きます。",
   "cfg.uiFontPx.desc": "サイドバーの基本文字サイズ (px, 12〜16)。変更すると即座に反映されます。",
   "cfg.autoSetup.desc": "起動時に不足ツールを自動で導入します。拡張のストレージ内に専用 venv を作り、ninja / pyocd / pyelftools を pip で入れます(システム Python には触れません)。arm-none-eabi-gcc と python3 は自動で導入できないため対象外です。無効にすると導入せずに不足の通知だけを出します。"
 }

@@ -1,7 +1,7 @@
 {
   "name": "stm32-ext",
   "displayName": "STM32 Extension (goodbye_cubeide)",
-  "description": "Build, flash, and live-monitor STM32 projects in VS Code: Ninja+ccache builds, one-click pyOCD (default) or CubeProgrammer flash with verify, Command Center sidebar, hierarchical Struct Live Expressions up to 200Hz, and real-time Oscilloscope graph with CSV export.",
+  "description": "Build, flash, and live-monitor STM32 projects in VS Code: dedicated STM32 Studio cockpit, Ninja+ccache builds, pyOCD/CubeProgrammer flash with verify, CubeIDE-parity Struct Live Expressions with DWARF autocomplete, and 100Hz Oscilloscope recording with CSV export/replay.",
   "version": "2.2.0",
   "icon": "resources/icon.png",
   "publisher": "goodbye-cubeide",
@@ -34,7 +34,9 @@
     "live-watch",
     "ninja"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "workspaceContains:**/.cproject"
+  ],
   "main": "./out/extension.js",
   "bin": {
     "stm32": "./out/cli/stm32.js"
@@ -103,7 +105,8 @@
       },
       {
         "command": "stm32ext.openWorkbench",
-        "title": "%cmd.openWorkbench.title%"
+        "title": "%cmd.openWorkbench.title%",
+        "icon": "$(circuit-board)"
       },
       {
         "command": "stm32ext.copyErrorLog",
@@ -119,6 +122,12 @@
         {
           "command": "stm32ext.openBuildDiag",
           "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "stm32ext.openWorkbench",
+          "group": "navigation"
         }
       ]
     },
@@ -149,24 +158,6 @@
         "mac": "cmd+alt+g"
       }
     ],
-    "viewsContainers": {
-      "activitybar": [
-        {
-          "id": "stm32ext",
-          "title": "STM32",
-          "icon": "resources/stm32.svg"
-        }
-      ]
-    },
-    "views": {
-      "stm32ext": [
-        {
-          "id": "stm32ext-sidebar",
-          "name": "STM32",
-          "type": "webview"
-        }
-      ]
-    },
     "debuggers": [
       {
         "type": "stm32-dap",
@@ -250,8 +241,20 @@
           "type": "number",
           "default": 100,
           "minimum": 1,
-          "maximum": 200,
+          "maximum": 500,
           "description": "%cfg.pollHz.desc%"
+        },
+        "stm32ext.displayRateHz": {
+          "type": "number",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 240,
+          "description": "%cfg.displayRateHz.desc%"
+        },
+        "stm32ext.openStudioOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "description": "%cfg.openStudioOnStartup.desc%"
         },
         "stm32ext.uiFontPx": {
           "type": "number",
