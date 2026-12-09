@@ -63,6 +63,7 @@ export function spawnCli(
   args: string[],
   timeoutMs?: number,
   signal?: AbortSignal,
+  maxOutputBytes: number = MAX_OUTPUT_BYTES,
 ): Promise<SpawnResult> {
   if (signal?.aborted) {
     return Promise.resolve({
@@ -148,13 +149,13 @@ export function spawnCli(
       if (stdoutTruncated) {
         return;
       }
-      if (stdoutBytes + d.length > MAX_OUTPUT_BYTES) {
-        const remaining = Math.max(0, MAX_OUTPUT_BYTES - stdoutBytes);
+      if (stdoutBytes + d.length > maxOutputBytes) {
+        const remaining = Math.max(0, maxOutputBytes - stdoutBytes);
         if (remaining > 0) {
           stdout += stdoutDecoder.write(d.subarray(0, remaining));
         }
         stdout += stdoutDecoder.end() + TRUNCATION_NOTICE;
-        stdoutBytes = MAX_OUTPUT_BYTES;
+        stdoutBytes = maxOutputBytes;
         stdoutTruncated = true;
         return;
       }
@@ -166,13 +167,13 @@ export function spawnCli(
       if (stderrTruncated) {
         return;
       }
-      if (stderrBytes + d.length > MAX_OUTPUT_BYTES) {
-        const remaining = Math.max(0, MAX_OUTPUT_BYTES - stderrBytes);
+      if (stderrBytes + d.length > maxOutputBytes) {
+        const remaining = Math.max(0, maxOutputBytes - stderrBytes);
         if (remaining > 0) {
           stderr += stderrDecoder.write(d.subarray(0, remaining));
         }
         stderr += stderrDecoder.end() + TRUNCATION_NOTICE;
-        stderrBytes = MAX_OUTPUT_BYTES;
+        stderrBytes = maxOutputBytes;
         stderrTruncated = true;
         return;
       }

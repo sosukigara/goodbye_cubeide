@@ -2554,7 +2554,7 @@ def _main(argv):
                          **index_of(catalog["flats"])}
         body["roots"] = catalog["roots"]
         body["catalog_skipped"] = catalog["skipped"]
-    print(json.dumps(body, indent=2))
+    print(json.dumps(body, separators=(",", ":")))
     return 0
 
 

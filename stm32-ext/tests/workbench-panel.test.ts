@@ -562,4 +562,59 @@ describe("STM32 Studio bottom dock (Build Diagnostics & Log Viewer)", () => {
     pushWorkbenchMessage({ kind: "log-line", line: "ignored" });
     expect(sent).toHaveLength(1);
   });
+
+  it("ingests catalog roots (tree: null) for non-DebugGlobal projects and populates autocomplete + direct add", () => {
+    const w = bootWb();
+    w.post({
+      kind: "live-types",
+      tree: null,
+      roots: [
+        {
+          name: "g_motor",
+          path: "g_motor",
+          address: "0x20000000",
+          size: 16,
+          type: "Motor",
+          kind: "struct",
+          children: [
+            {
+              name: "pid",
+              path: "g_motor.pid",
+              address: "0x20000000",
+              size: 12,
+              type: "Pid",
+              kind: "struct",
+              children: [
+                { name: "kp", path: "g_motor.pid.kp", address: "0x20000000", size: 4, type: "float", kind: "float", children: [] },
+              ],
+            },
+            { name: "rpm", path: "g_motor.rpm", address: "0x2000000c", size: 4, type: "float", kind: "float", children: [] },
+          ],
+        },
+      ],
+      index: {
+        "g_motor.pid.kp": { size: 4, kind: "float", signed: true, type: "float" },
+        "g_motor.rpm": { size: 4, kind: "float", signed: true, type: "float" },
+      },
+    });
+
+    // Predictive autocomplete suggests catalog struct & members with DWARF addresses
+    const picker = w.el("wb-var-picker");
+    picker.value = "g_motor.";
+    picker.fire("input");
+    const acList = w.el("wb-ac-list");
+    expect(acList.getAttribute("data-open")).toBe("1");
+    expect(acList.children.length).toBeGreaterThanOrEqual(2);
+    const acTexts = acList.children.map((c) => c.textContent);
+    expect(acTexts.some((t) => t.includes("g_motor.pid"))).toBe(true);
+    expect(acTexts.some((t) => t.includes("g_motor.rpm"))).toBe(true);
+    expect(acTexts.some((t) => t.includes("0x2000000c"))).toBe(true);
+
+    // Clicking Add on a catalog struct name adds leaves directly without falling back to var-pick
+    picker.value = "g_motor";
+    w.el("wb-var-add").fire("click");
+    expect(w.posted).toContainEqual({ kind: "var-add", name: "g_motor.pid.kp" });
+    expect(w.posted).toContainEqual({ kind: "var-add", name: "g_motor.rpm" });
+    expect(w.posted.some((m) => m["kind"] === "var-pick")).toBe(false);
+  });
 });

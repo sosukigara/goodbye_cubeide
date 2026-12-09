@@ -486,6 +486,7 @@ export class LivePanelProvider {
   private postTarget?: vscode.Webview;
   private resolution?: ElfResolution;
   private catalogRoots: CatalogNode[] | undefined = undefined;
+  private lastResolveError: string | undefined = undefined;
   private mcu = "";
   private scriptsDir = "";
   private storage?: vscode.Memento;
@@ -689,7 +690,16 @@ export class LivePanelProvider {
       for (const [name, meta] of this.leafMeta) {
         index[name] = meta;
       }
-      void target.postMessage({ kind: "live-types", tree: res.tree, index });
+      const types = {
+        kind: "live-types",
+        tree: res.tree,
+        ...(res.roots === undefined ? {} : { roots: res.roots }),
+        index,
+      };
+      void target.postMessage(types);
+      if (this.catalogRoots !== undefined) {
+        void target.postMessage({ kind: "live-catalog", roots: this.catalogRoots });
+      }
     }
     void target.postMessage({
       kind: "live-status",
@@ -722,9 +732,22 @@ export class LivePanelProvider {
    * only control surface and the graph panel a second subscriber. Both are
    * built from messages, never from an HTML assignment.
    */
+  get resolveError(): string | undefined {
+    return this.lastResolveError;
+  }
+  hasResolution(): boolean {
+    return this.resolution !== undefined;
+  }
+  setResolveError(msg: string | undefined, notify = false): void {
+    this.lastResolveError = msg;
+    if (notify && msg !== undefined) {
+      this.postStatus("error", `ELF 変数解決失敗: ${msg}`);
+    }
+  }
   setResolution(res: ElfResolution, mcu: string, roots?: CatalogNode[], opts?: { readonly autoStart?: boolean }): void {
     this.resolution = res;
     this.catalogRoots = roots;
+    this.lastResolveError = undefined;
     this.mcu = mcu;
     // Registered variables are monitored automatically: the first resolution
     // seeds every resolved leaf so values appear without clicking anything.
@@ -762,11 +785,18 @@ export class LivePanelProvider {
     // Registered type targets get it too: a graph panel opened before this
     // build has no type map yet, and without this it decoded every sample as
     // unplottable — a blank canvas with a populated legend.
-    const types = { kind: "live-types", tree: res.tree, index };
+    const types = {
+      kind: "live-types",
+      tree: res.tree,
+      ...(res.roots === undefined ? {} : { roots: res.roots }),
+      index,
+    };
     this.post(types);
     this.postToTypeTargets(types);
     if (this.catalogRoots !== undefined) {
-      this.post({ kind: "live-catalog", roots: this.catalogRoots });
+      const cat = { kind: "live-catalog", roots: this.catalogRoots };
+      this.post(cat);
+      this.postToTypeTargets(cat);
     }
     this.post({ kind: "live-watchlist", names: this.watchNames() });
     if (opts?.autoStart !== false) {
@@ -1680,7 +1710,12 @@ export class LivePanelProvider {
       for (const [name, meta] of this.leafMeta) {
         index[name] = meta;
       }
-      const types = { kind: "live-types", tree: this.resolution.tree, index };
+      const types = {
+        kind: "live-types",
+        tree: this.resolution.tree,
+        ...(this.resolution.roots === undefined ? {} : { roots: this.resolution.roots }),
+        index,
+      };
       void target.postMessage(types);
       if (this.catalogRoots !== undefined) {
         void target.postMessage({ kind: "live-catalog", roots: this.catalogRoots });
@@ -2755,6 +2790,79 @@ export async function restoreLiveAfterReload(
     /* restore is best-effort; reresolveLive already logs its own failures */
   }
 }
+const ELF_RESOLVE_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+function newestElfInDir(dir: string): string | undefined {
+  try {
+    let bestPath: string | undefined;
+    let bestMtime = -1;
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith(".elf")) {
+        continue;
+      }
+      const full = join(dir, entry);
+      try {
+        const st = statSync(full);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          bestPath = full;
+        }
+      } catch {
+        /* skip unreadable entry */
+      }
+    }
+    return bestPath;
+  } catch {
+    return undefined;
+  }
+}
+
+function readMcuFromProject(projectRoot: string): string {
+  try {
+    const xml = readFileSync(join(projectRoot, ".cproject"), "utf8");
+    const projectName = basename(projectRoot);
+    const cfg = parseCproject(xml, {
+      projectNameHint: projectName,
+      workspaceRoots: { [projectName]: projectRoot },
+      defaultRoot: eclipseWorkspaceRoot(projectRoot, (p) => existsSync(p)),
+    });
+    return cfg.mcu;
+  } catch {
+    return "";
+  }
+}
+
+export function findExistingBuiltElf(
+  buildPanel: { snapshot(): { readonly elfPath?: string } },
+  projectRoots?: readonly string[],
+): { readonly elfPath: string; readonly mcu: string } | undefined {
+  const snapElf = buildPanel.snapshot().elfPath;
+  const selDir = getSelectedDir();
+  const candidates: string[] = [];
+  if (selDir !== undefined && selDir !== "") {
+    candidates.push(selDir);
+  }
+  const discovered = projectRoots ?? currentProjects().map((p) => p.dir);
+  for (const dir of discovered) {
+    if (!candidates.includes(dir)) {
+      candidates.push(dir);
+    }
+  }
+  if (snapElf !== undefined && snapElf !== "" && existsSync(snapElf)) {
+    const mcu = candidates.length > 0 ? readMcuFromProject(candidates[0]!) : "";
+    return { elfPath: snapElf, mcu };
+  }
+  for (const root of candidates) {
+    for (const sub of ["build-ext", "Debug", "build"]) {
+      const elf = newestElfInDir(join(root, sub));
+      if (elf !== undefined) {
+        return { elfPath: elf, mcu: readMcuFromProject(root) };
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Per-build ELF re-resolution for the Live monitor (todo5a). */
 async function reresolveLive(
   channel: vscode.OutputChannel,
@@ -2763,24 +2871,28 @@ async function reresolveLive(
   elfPath: string,
   mcu: string,
   opts?: { readonly autoStart?: boolean },
-): Promise<void> {
+): Promise<boolean> {
   if (live === undefined || scriptsDir === undefined) {
-    return;
+    return false;
   }
   try {
-    // --all-members: the whole DWARF tree, so the sidebar can offer struct
+    // --all-members: the whole DWARF tree, so the Studio can offer struct
     // selection and every leaf carries its real width and signedness. The
     // host then filters it down to the watchlist before the sidecar sees it.
     // --catalog: the resolver's additive roots array for the variable picker.
-    // It is requested only from the python resolver: the nm/size fallback
-    // resolves single symbols on demand and has no DWARF structure to build a
-    // catalog from. When roots are absent the sidebar keeps the type tree, so
-    // nothing else changes.
+    // Use a 64 MiB stdout ceiling: real STM32 HAL/CMSIS ELFs with --catalog
+    // can easily exceed the 2 MiB default CLI cap and truncate JSON output.
     let catalogStdout = "";
     const res = await resolveElf(
       elfPath,
       (elf: string, extra: readonly string[] = []) =>
-        spawnCli(sidecarPythonNow(), [join(scriptsDir, "elf_resolve.py"), elf, ...extra, "--json"]).then((out) => {
+        spawnCli(
+          sidecarPythonNow(),
+          [join(scriptsDir, "elf_resolve.py"), elf, ...extra, "--json"],
+          undefined,
+          undefined,
+          ELF_RESOLVE_MAX_OUTPUT_BYTES,
+        ).then((out) => {
           catalogStdout = out.stdout;
           return out;
         }),
@@ -2795,8 +2907,12 @@ async function reresolveLive(
     if (res.unresolved.length > 0) {
       channel.appendLine(`[live] unresolved: ${res.unresolved.join(", ")}`);
     }
+    return true;
   } catch (err) {
-    channel.appendLine(`[live] resolve failed: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    live.setResolveError(msg, opts?.autoStart !== false);
+    channel.appendLine(`[live] resolve failed: ${msg}`);
+    return false;
   }
 }
 
@@ -3046,6 +3162,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     this.flashResult = "";
     this.post({ kind: "flash-progress", phase, percent, ...(busy === undefined ? {} : { busy }) });
     this.pushState();
+  }
+  /** Update cached live-drop summary (used even when no sidebar view is mounted). */
+  setLiveDrop(summary: string): void {
+    this.liveDrop = summary;
   }
   /** Dynamically update sidebar font size without reloading the window. */
   setUiFontPx(fontPx: number): void {
@@ -3391,6 +3511,11 @@ export function activate(context: vscode.ExtensionContext): void {
     // finishes.
     pickGraphVariables: (query: string) => { void pickGraphVariablesFlow(query); },
   });
+  // Register Studio/state hooks directly at activation so they work without
+  // the legacy left-sidebar view ever being resolved.
+  buildPanel.setSettledHandler(() => { sidebar.refresh(); });
+  livePanel.setLogSink((line) => { sidebar.appendLog(line); });
+  livePanel.setDropSink((summary) => { sidebar.setLiveDrop(summary); });
   // graph-download-csv had no host handler at all: the panel asked, nothing
   // answered. The host owns the file write, so the panel needs no reply.
   graphPanel.setDownloadHandler((rows) => { void writeGraphCsv(channel, rows); });
@@ -3483,17 +3608,42 @@ export function activate(context: vscode.ExtensionContext): void {
   // The sidebar keeps Project/Build/Flash/Log; Graph and Variables each have
   // their own editor-area panel.
   let variableWebviewPanel: vscode.WebviewPanel | undefined;
+  const ensureLiveResolved = async (opts?: { readonly autoStart?: boolean }): Promise<boolean> => {
+    if (livePanel.variableCandidates().length > 0) {
+      return true;
+    }
+    const found = findExistingBuiltElf(buildPanel);
+    if (found === undefined) {
+      return false;
+    }
+    return await reresolveLive(channel, livePanel, scriptsDir, found.elfPath, found.mcu, opts);
+  };
   /**
    * One QuickPick, two consumers: the variable tab adds what it picks to the
    * watchlist, the graph panel adds it as plotted series (which registers the
    * watch too, through the single choke point in addSeries).
    */
   const pickVariables = async (query: string, add: (name: string) => void): Promise<void> => {
-    const candidates = livePanel.variableCandidates();
+    let candidates = livePanel.variableCandidates();
     if (candidates.length === 0) {
-      void vscode.window.showWarningMessage(
-        "STM32: 選択できる変数がありません — 先にビルドしてください",
-      );
+      await ensureLiveResolved({ autoStart: false });
+      candidates = livePanel.variableCandidates();
+    }
+    if (candidates.length === 0) {
+      const err = livePanel.resolveError;
+      if (err !== undefined) {
+        void vscode.window.showWarningMessage(
+          `STM32: 変数の解決に失敗しました — ${err}`,
+        );
+      } else if (livePanel.hasResolution()) {
+        void vscode.window.showWarningMessage(
+          "STM32: ELF から監視可能な RAM 変数が見つかりませんでした (-g3 デバッグ情報付きでビルドしてください)",
+        );
+      } else {
+        void vscode.window.showWarningMessage(
+          "STM32: 選択できる変数がありません — 先にビルドしてください",
+        );
+      }
       return;
     }
     const qp = vscode.window.createQuickPick();
@@ -3639,7 +3789,11 @@ export function activate(context: vscode.ExtensionContext): void {
     mountWorkbenchPanel(panel.webview, seed);
     buildPanel.setPostTarget(panel.webview);
     livePanel.addTypeTarget(panel.webview);
+    graphPanel.setSidebarTarget(panel.webview);
     livePanel.replayTo(panel.webview);
+    if (!livePanel.hasResolution()) {
+      void ensureLiveResolved({ autoStart: false });
+    }
     const msgDisp = panel.webview.onDidReceiveMessage((raw: unknown) => {
       if (typeof raw !== "object" || raw === null) return;
       const r = raw as Record<string, unknown>;
@@ -3740,6 +3894,7 @@ export function activate(context: vscode.ExtensionContext): void {
       unmountWorkbenchPanel(panel.webview);
       buildPanel.removePostTarget(panel.webview);
       livePanel.removeTypeTarget(panel.webview);
+      graphPanel.removeSidebarTarget(panel.webview);
       if (workbenchWebviewPanel === panel) {
         workbenchWebviewPanel = undefined;
       }

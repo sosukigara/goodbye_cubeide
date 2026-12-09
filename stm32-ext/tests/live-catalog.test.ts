@@ -3,7 +3,8 @@
 // requests it, keeps it, and hands it to the sidebar as a NEW live-catalog
 // message, leaving live-types and the sidecar payload exactly as they are.
 import { describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -30,7 +31,7 @@ vi.mock("vscode", () => ({
   QuickPickItemKind: { Separator: -1 },
 }));
 
-import { LivePanelProvider, parseCatalogRoots } from "../src/extension.js";
+import { findExistingBuiltElf, LivePanelProvider, parseCatalogRoots } from "../src/extension.js";
 import type { ElfResolution } from "../src/live/elfResolver.js";
 import {
   buildResolutionJson,
@@ -383,5 +384,33 @@ describe("parseElfResolutionJson preserves catalog roots, index, bitfield enums,
     expect(findSymbol(res, "ch")?.kind).toBe("scalar");
     expect(findSymbol(res, "p_str")?.kind).toBe("scalar");
     expect(findSymbol(res, "label")?.kind).toBe("string");
+  });
+
+  it("forwards live-catalog and resolveError state to typeTargets and discovers existing ELFs on disk", () => {
+    const lp = new LivePanelProvider(CHANNEL);
+    const posted: Record<string, unknown>[] = [];
+    lp.addTypeTarget(fakeView(posted) as never);
+
+    lp.setResolveError("elf_resolve failed: stripped", false);
+    expect(lp.resolveError).toBe("elf_resolve failed: stripped");
+    expect(lp.hasResolution()).toBe(false);
+
+    const roots = parseCatalogRoots(ROOTS_JSON);
+    lp.setResolution({ ...catalogResolution(), roots: roots as never }, "STM32G474RE", roots, { autoStart: false });
+    expect(lp.resolveError).toBeUndefined();
+    expect(lp.hasResolution()).toBe(true);
+    expect(posted.some((m) => m["kind"] === "live-catalog")).toBe(true);
+    expect(posted.some((m) => m["kind"] === "live-types" && Array.isArray(m["roots"]))).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "stm32-elf-discover-"));
+    try {
+      mkdirSync(join(dir, "build-ext"), { recursive: true });
+      const elfFile = join(dir, "build-ext", "firmware.elf");
+      writeFileSync(elfFile, "fake-elf");
+      const found = findExistingBuiltElf({ snapshot: () => ({}) }, [dir]);
+      expect(found?.elfPath).toBe(elfFile);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1227,7 +1227,8 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + `window.addEventListener('message', (e) => {`
   + ` const m = (e && e.data) || {}; const k = m.kind;`
   + ` if (k === 'live-bootstrap' && m.state) applyBootstrap(m.state);`
-  + ` else if (k === 'live-types') { S.treeMeta = new Map(); if (m.tree) ingestTree(m.tree, '', { n: 0 }); S.types = new Map(); if (m.index && typeof m.index === 'object') { const ks = Object.keys(m.index); for (let i = 0; i < ks.length; i += 1) S.types.set(ks[i], m.index[ks[i]]); } S.decoded.clear(); rebuildVars(); }`
+  + ` else if (k === 'live-types') { S.treeMeta = new Map(); const seq = { n: 0 }; if (m.tree) ingestTree(m.tree, '', seq); if (Array.isArray(m.roots)) ingestTree(m.roots, '', seq); S.types = new Map(); if (m.index && typeof m.index === 'object') { const ks = Object.keys(m.index); for (let i = 0; i < ks.length; i += 1) S.types.set(ks[i], m.index[ks[i]]); } S.decoded.clear(); rebuildVars(); }`
+  + ` else if (k === 'live-catalog' && Array.isArray(m.roots)) { ingestTree(m.roots, '', { n: S.treeMeta.size }); rebuildVars(); }`
   + ` else if (k === 'live-watchlist' && Array.isArray(m.names)) { S.watched = Object.create(null); S.order = []; for (let i = 0; i < m.names.length; i += 1) { const n = String(m.names[i]); if (n && !S.watched[n]) { S.watched[n] = true; S.order.push(n); } } rebuildVars(); }`
   + ` else if (k === 'live-sample' && Array.isArray(m.samples)) onSamples(m.samples);`
   + ` else if (k === 'live-status') { if (typeof m.state === 'string') S.liveState = m.state; if (m.state === 'error' && typeof m.text === 'string') S.liveError = m.text; else if (m.state === 'running') S.liveError = ''; S.liveConnected = S.liveState === 'running' || S.liveState === 'paused'; renderHeader(); }`
