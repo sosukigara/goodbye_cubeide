@@ -382,7 +382,7 @@ describe("P0-12: a session outlives its sidecar's clean exit", () => {
     // left the values frozen for the rest of the VSCode session.
     expect(close).not.toMatch(/if \(code === 0\)/);
     expect(close).toContain("MAX_AUTO_RESTARTS");
-    expect(close).toContain("void this.spawnPoll(args)");
+    expect(close).toContain("void this.spawnPoll(command, args)");
     // An intentional stop still means stop.
     expect(close).toContain("no auto-restart");
   });
@@ -393,7 +393,7 @@ describe("P0-12: a session outlives its sidecar's clean exit", () => {
       extensionSource.indexOf('child.on("close"') + 3000,
     );
     const busy = close.indexOf("isProbeBusyOutput");
-    const restart = close.indexOf("void this.spawnPoll(args)");
+    const restart = close.indexOf("void this.spawnPoll(command, args)");
     expect(busy).toBeGreaterThan(-1);
     expect(restart).toBeGreaterThan(busy);
   });

@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { DEFAULT_CLI, resolveCliPath, runFlash, type FlashSettings } from "./flash/backend";
 import { parseSidebarMessage, renderSidebar, type SidebarState } from "./panels/sidebar";
 import { parseRecordedCsv } from "./live/recorder";
+import { buildPollInvocation, buildResolveInvocation } from "./live/sidecar";
 import {
   mountWorkbenchPanel,
   pushWorkbenchMessage,
@@ -749,22 +750,8 @@ export class LivePanelProvider {
     this.catalogRoots = roots;
     this.lastResolveError = undefined;
     this.mcu = mcu;
-    // Registered variables are monitored automatically: the first resolution
-    // seeds every resolved leaf so values appear without clicking anything.
-    // The seed is keyed on its own flag, not on "the list is empty": after the
-    // user removes the last variable, the empty list has to stay empty across
-    // the next build instead of refilling itself with everything.
-    if (
-      this.storage?.get<unknown>(WATCHLIST_INIT_KEY) !== true
-      && this.watchNames().length === 0
-      && Array.isArray(res.symbols)
-    ) {
-      const leaves = res.symbols.map((s) => s.name).filter((n) => typeof n === "string");
-      if (leaves.length > 0) {
-        void this.storage?.update(WATCHLIST_KEY, leaves);
-        void this.storage?.update(WATCHLIST_INIT_KEY, true);
-      }
-    }
+    // Never auto-seed every resolved ELF symbol into the watchlist: only
+    // variables explicitly registered by the user are polled and displayed.
     void this.storage?.update(LIVE_ELF_KEY, { elfPath: res.elf, mcu });
     const index: Record<string, LeafMeta> = Object.create(null);
     this.leafMeta = new Map();
@@ -799,8 +786,10 @@ export class LivePanelProvider {
       this.postToTypeTargets(cat);
     }
     this.post({ kind: "live-watchlist", names: this.watchNames() });
-    if (opts?.autoStart !== false) {
+    if (opts?.autoStart !== false && this.watchNames().length > 0) {
       void this.startSession();
+    } else if (this.watchNames().length === 0) {
+      this.postStatus("idle", "ELF を読み込みました — 監視する変数を追加してください");
     } else {
       this.postStatus("idle", "前回の ELF を復元しました — 監視開始で接続できます");
     }
@@ -1212,7 +1201,7 @@ export class LivePanelProvider {
     if (gen !== this.sessionGen) {
       return;
     }
-    const args = [join(this.scriptsDir, "live_poll.py"),
+    const pollArgs = [
       "--resolution", this.resJsonPath, "--out", this.csvPath,
       "--hz", String(hz),
       // P0-12: the hard 3600s cap made every session die silently after an
@@ -1220,13 +1209,14 @@ export class LivePanelProvider {
       // session; the session ends when the user stops it, not on a clock.
       "--seconds", "2147483647",
       "--target", targetOfMcu(this.mcu), ...extraArgs(mergedExtras)];
-    this.slog(`start: python3 ${args.join(" ")} (leaves=${inWindow.length} extras=${mergedExtras.length})`);
+    const inv = buildPollInvocation(this.scriptsDir, sidecarPythonNow(), pollArgs);
+    this.slog(`start [${inv.backend}]: ${inv.command} ${inv.args.join(" ")} (leaves=${inWindow.length} extras=${mergedExtras.length})`);
     if (gen !== this.sessionGen) {
       return;
     }
-    await this.spawnPoll(args, gen);
+    await this.spawnPoll(inv.command, inv.args, gen);
   }
-  private async spawnPoll(args: string[], expectedGen?: number): Promise<void> {
+  private async spawnPoll(command: string, args: string[], expectedGen?: number): Promise<void> {
     if (expectedGen !== undefined && expectedGen !== this.sessionGen) {
       return;
     }
@@ -1237,7 +1227,7 @@ export class LivePanelProvider {
     }
     // Fresh spawn clears the intentional-stop flag (see startSession).
     this.stopped = false;
-    const child = spawn(sidecarPythonNow(), args, { cwd: dirname(this.csvPath) || "." });
+    const child = spawn(command, args, { cwd: dirname(this.csvPath) || "." });
     this.child = child;
     this.childPid = child.pid;
     let errTail = "";
@@ -1351,7 +1341,7 @@ export class LivePanelProvider {
         this.postStatus("starting", code === 0
           ? "セッションが終了したため再開します"
           : `監視が切断されました (${how}) — 再開します`);
-        void this.spawnPoll(args);
+        void this.spawnPoll(command, args);
         return;
       }
       this.postStatus("error", `監視が終了しました (${how}) — STM32 ログを確認してください`,
@@ -2885,17 +2875,19 @@ async function reresolveLive(
     let catalogStdout = "";
     const res = await resolveElf(
       elfPath,
-      (elf: string, extra: readonly string[] = []) =>
-        spawnCli(
-          sidecarPythonNow(),
-          [join(scriptsDir, "elf_resolve.py"), elf, ...extra, "--json"],
+      (elf: string, extra: readonly string[] = []) => {
+        const inv = buildResolveInvocation(scriptsDir, sidecarPythonNow(), elf, extra);
+        return spawnCli(
+          inv.command,
+          inv.args,
           undefined,
           undefined,
           ELF_RESOLVE_MAX_OUTPUT_BYTES,
         ).then((out) => {
           catalogStdout = out.stdout;
           return out;
-        }),
+        });
+      },
       ["--all-members", "--catalog"],
     );
     const roots = parseCatalogRoots(catalogStdout);

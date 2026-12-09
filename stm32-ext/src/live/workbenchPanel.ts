@@ -219,7 +219,7 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` collapsed: Object.create(null),`
   + ` format: Object.create(null),`
   + ` globalFormat: 'dec',`
-  + ` onlyWatched: false,`
+  + ` onlyWatched: true,`
   + ` varQuery: '',`
   + ` graphSeries: [],`
   + ` graphBuf: new Map(),`
@@ -725,6 +725,7 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` rowIndex.clear(); varTbody.textContent = '';`
   + ` buildTree();`
   + ` function walk(nd, chunkKey) {`
+  + `  if (S.onlyWatched && (nd.isGroup ? nd.watchedCount === 0 : !S.watched[nd.path])) return;`
   + `  const tr = mkVarRow(nd);`
   + `  if (chunkKey) tr.setAttribute('data-chunk', chunkKey);`
   + `  rowIndex.set(nd.path, tr); varTbody.appendChild(tr); paintVarRow(tr);`
@@ -1148,7 +1149,7 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` });`
   + `}`
   + `if (varSearch) varSearch.addEventListener('input', () => { S.varQuery = varSearch.value || ''; applyVarFilter(); });`
-  + `if (onlyWatchedChk) onlyWatchedChk.addEventListener('change', () => { S.onlyWatched = !!onlyWatchedChk.checked; applyVarFilter(); });`
+  + `if (onlyWatchedChk) onlyWatchedChk.addEventListener('change', () => { S.onlyWatched = !!onlyWatchedChk.checked; rebuildVars(); });`
   + `if (expandAllBtn) expandAllBtn.addEventListener('click', () => { S.collapsed = Object.create(null); rebuildVars(); });`
   + `if (collapseAllBtn) collapseAllBtn.addEventListener('click', () => { nodeMap.forEach((nd, p) => { if (nd.isGroup) S.collapsed[p] = true; }); rebuildVars(); });`
   + `for (let i = 0; i < fmtBtns.length; i += 1) {`
@@ -1302,7 +1303,7 @@ export function workbenchPanelHtml(seed: WorkbenchSeed, nonce: string = makeNonc
     + `</div>`
     + `<button data-testid="wb-var-add" type="button" class="primary mini-btn">追加</button>`
     + `<input data-testid="wb-var-search" type="text" placeholder="フィルタ…" aria-label="変数を検索" style="flex:0.8 1 100px">`
-    + `<label class="chk"><input data-testid="wb-only-watched" type="checkbox">監視中のみ</label>`
+    + `<label class="chk"><input data-testid="wb-only-watched" type="checkbox" checked>監視中のみ</label>`
     + `</div>`
     + `<div class="pane-body">`
     + `<table class="vars" role="treegrid"><colgroup><col class="c-name"><col class="c-val"><col class="c-addr"><col class="c-write"><col class="c-ops"></colgroup>`

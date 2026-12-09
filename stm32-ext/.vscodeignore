@@ -19,3 +19,4 @@ build-ext/**
 .pytest_cache/**
 .vscodeignore
 *.tgz
+rust-sidecar/**

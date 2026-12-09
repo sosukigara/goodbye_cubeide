@@ -419,9 +419,15 @@ describe("STM32 Studio Live Expressions struct tree & Oscilloscope", () => {
       },
     });
 
+    // Only registered (watched) variables render in the table; unregistered symbols stay out of DOM
+    expect(w.varRow("motor.pid.kp")).toBeUndefined();
+    w.post({ kind: "live-watchlist", names: ["motor.pid.kp", "motor.bad_ptr"] });
+    expect(w.varRow("motor.pid.ki")).toBeUndefined();
+
     // Address column validates MCU range
     expect(w.varRow("motor.pid.kp")?.children[2]?.textContent).toBe("0x20000100");
     expect(w.varRow("motor.bad_ptr")?.children[2]?.textContent).toBe("<invalid ptr>");
+    w.post({ kind: "live-watchlist", names: [] });
 
     // Predictive autocomplete on bare prefix -> Tab chains into struct members
     const picker = w.el("wb-var-picker");

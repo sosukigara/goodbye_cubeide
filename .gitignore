@@ -34,6 +34,10 @@ stm32-graph.csv
 # Packaged extension output
 *.vsix
 
+# Rust sidecar build output (regenerate with `npm run build:rust`)
+stm32-ext/rust-sidecar/target/
+stm32-ext/bin/
+
 # Editor / OS
 .DS_Store
 *.swp

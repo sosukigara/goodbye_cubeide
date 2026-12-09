@@ -140,16 +140,13 @@ describe("nothing-pollable start attempts are reported once", () => {
   });
 });
 
-describe("auto-monitor seeds the watchlist once, then respects the user", () => {
-  it("seeds every resolved leaf when nothing has been decided yet", () => {
+describe("watchlist stays empty until the user explicitly registers variables", () => {
+  it("does not auto-seed resolved leaves on first build", () => {
     const { store } = liveWith([], false);
-    expect(store.get(WATCHLIST_KEY)).toEqual(["sys.loop_hz"]);
-    expect(store.get(WATCHLIST_INIT_KEY)).toBe(true);
+    expect(store.get(WATCHLIST_KEY)).toEqual([]);
   });
 
   it("does not refill a list the user emptied", () => {
-    // An explicit removal of the last variable is a decision: the next
-    // resolution must not auto-seed everything back over it.
     const { store } = liveWith([], true);
     expect(store.get(WATCHLIST_KEY)).toEqual([]);
   });

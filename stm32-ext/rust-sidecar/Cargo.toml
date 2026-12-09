@@ -1,0 +1,20 @@
+[package]
+name = "stm32-sidecar"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust sidecar for STM32 Studio (DWARF ELF resolver + zero-halt SWD live poller)"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+gimli = "0.31"
+object = "0.36"
+probe-rs = "0.27"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpp_demangle = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

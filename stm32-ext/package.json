@@ -43,6 +43,7 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
+    "build:rust": "cargo build --release --manifest-path rust-sidecar/Cargo.toml && mkdir -p bin && cp rust-sidecar/target/release/stm32-sidecar bin/stm32-sidecar",
     "typecheck": "tsc --noEmit",
     "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit",
     "test": "vitest run",
