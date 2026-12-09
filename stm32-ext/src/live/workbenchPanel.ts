@@ -222,6 +222,7 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` onlyWatched: true,`
   + ` varQuery: '',`
   + ` graphSeries: [],`
+  + ` graphSeriesSet: Object.create(null),`
   + ` graphBuf: new Map(),`
   + ` timebaseSec: 10,`
   + ` graphFreeze: false,`
@@ -844,6 +845,9 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + `}`
   // Oscilloscope Graph Engine (Live + Replay)
   + `function renderLegend() {`
+  + ` const gset = Object.create(null);`
+  + ` for (let i = 0; i < S.graphSeries.length; i += 1) gset[S.graphSeries[i]] = true;`
+  + ` S.graphSeriesSet = gset;`
   + ` if (!legendEl) return;`
   + ` legendEl.textContent = '';`
   + ` if (S.graphSeries.length === 0) {`
@@ -1021,9 +1025,11 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + `const dirty = Object.create(null);`
   + `let paintQueued = false;`
   + `let lastFlushMs = 0;`
+  + `let lastRecUiMs = 0;`
   + `function flushSamples() {`
   + ` paintQueued = false;`
-  + ` lastFlushMs = Date.now();`
+  + ` const now = Date.now();`
+  + ` lastFlushMs = now;`
   + ` const names = Object.keys(dirty);`
   + ` const dGroups = Object.create(null);`
   + ` for (let i = 0; i < names.length; i += 1) {`
@@ -1033,8 +1039,8 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` }`
   + ` const gs = Object.keys(dGroups);`
   + ` for (let i = 0; i < gs.length; i += 1) { const gtr = rowIndex.get(gs[i]); if (gtr) paintVarRow(gtr); }`
-  + ` syncRecUi();`
-  + ` if (!S.graphFreeze && S.graphMode === 'live') drawGraph();`
+  + ` if (S.recording || (now - lastRecUiMs) >= 250) { lastRecUiMs = now; syncRecUi(); }`
+  + ` if (!S.graphFreeze && S.graphMode === 'live' && S.graphSeries.length > 0) drawGraph();`
   + `}`
   + `function scheduleFlush() {`
   + ` if (paintQueued) return;`
@@ -1054,19 +1060,23 @@ const WB_SCRIPT = `var __SEED = __WB_SEED__;`
   + ` if (S.sampleTs.length > 600) S.sampleTs.shift();`
   + ` S.actualHz = recComputeActualHz(S.sampleTs, 1000);`
   + ` const recSnap = S.recording ? Object.create(null) : null;`
+  + ` const gset = S.graphSeriesSet;`
   + ` for (let i = 0; i < arr.length; i += 1) {`
   + `  const sm = arr[i]; if (!sm || typeof sm.name !== 'string' || sm.name === '') continue;`
   + `  const raw = String(sm.value === undefined || sm.value === null ? '' : sm.value);`
   + `  if (typeof sm.address === 'string' && sm.address !== '') S.addrs.set(sm.name, sm.address);`
   + `  S.last.set(sm.name, raw); dirty[sm.name] = true;`
-  + `  const dec = decodeLeaf(sm.name, raw);`
-  + `  if (!S.graphFreeze && S.graphSeries.indexOf(sm.name) >= 0 && isFinite(dec.num)) {`
-  + `   let buf = S.graphBuf.get(sm.name); if (!buf) { buf = []; S.graphBuf.set(sm.name, buf); }`
-  + `   buf.push({ t: now, v: dec.num }); if (buf.length > MAX_POINTS) buf.shift();`
-  + `  }`
-  + `  if (recSnap) {`
-  + `   if (!S.recColSet[sm.name]) { S.recColSet[sm.name] = true; S.recColumns.push(sm.name); }`
-  + `   recSnap[sm.name] = isFinite(dec.num) ? dec.num : dec.label;`
+  + `  const wantPlot = !S.graphFreeze && gset[sm.name] === true;`
+  + `  if (wantPlot || recSnap) {`
+  + `   const dec = decodeLeaf(sm.name, raw);`
+  + `   if (wantPlot && isFinite(dec.num)) {`
+  + `    let buf = S.graphBuf.get(sm.name); if (!buf) { buf = []; S.graphBuf.set(sm.name, buf); }`
+  + `    buf.push({ t: now, v: dec.num }); if (buf.length > MAX_POINTS) buf.shift();`
+  + `   }`
+  + `   if (recSnap) {`
+  + `    if (!S.recColSet[sm.name]) { S.recColSet[sm.name] = true; S.recColumns.push(sm.name); }`
+  + `    recSnap[sm.name] = isFinite(dec.num) ? dec.num : dec.label;`
+  + `   }`
   + `  }`
   + ` }`
   + ` if (recSnap && S.recFrames.length < MAX_REC_FRAMES) {`

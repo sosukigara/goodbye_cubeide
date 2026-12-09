@@ -500,6 +500,7 @@ export class LivePanelProvider {
   private sampleSink?: (rawSamples: readonly LiveSample[], coalescedSamples: readonly LiveSample[]) => void;
   private child: ChildProcess | undefined;
   private childPid: number | undefined;
+  private pollBackend: "rust" | "python" = "python";
   private tailTimer: NodeJS.Timeout | undefined;
   /** True after an intentional stop: suppresses the abnormal-exit auto-restart. */
   private stopped = false;
@@ -1201,15 +1202,19 @@ export class LivePanelProvider {
     if (gen !== this.sessionGen) {
       return;
     }
-    const pollArgs = [
-      "--resolution", this.resJsonPath, "--out", this.csvPath,
+    const basePollArgs = [
+      "--resolution", this.resJsonPath,
       "--hz", String(hz),
       // P0-12: the hard 3600s cap made every session die silently after an
       // hour. The sidecar takes a duration, so ask for one that outlives any
       // session; the session ends when the user stops it, not on a clock.
       "--seconds", "2147483647",
       "--target", targetOfMcu(this.mcu), ...extraArgs(mergedExtras)];
-    const inv = buildPollInvocation(this.scriptsDir, sidecarPythonNow(), pollArgs);
+    const probeInv = buildPollInvocation(this.scriptsDir, sidecarPythonNow(), basePollArgs);
+    const inv = probeInv.backend === "rust"
+      ? { ...probeInv, args: [...probeInv.args, "--stream"] }
+      : buildPollInvocation(this.scriptsDir, sidecarPythonNow(), ["--out", this.csvPath, ...basePollArgs]);
+    this.pollBackend = inv.backend;
     this.slog(`start [${inv.backend}]: ${inv.command} ${inv.args.join(" ")} (leaves=${inWindow.length} extras=${mergedExtras.length})`);
     if (gen !== this.sessionGen) {
       return;
@@ -1245,10 +1250,37 @@ export class LivePanelProvider {
       /* lock is best-effort */
     }
     const stdoutFramer = new LineFramer();
-    const handleStdoutLine = (rawLine: string): void => {
+    const isStreamMode = args.includes("--stream");
+    const parseStreamLine = (line: string): LiveSample | undefined => {
+      if (!line.startsWith("S\t")) {
+        return undefined;
+      }
+      const p1 = line.indexOf("\t", 2);
+      if (p1 < 0) return undefined;
+      const p2 = line.indexOf("\t", p1 + 1);
+      if (p2 < 0) return undefined;
+      const p3 = line.indexOf("\t", p2 + 1);
+      if (p3 < 0) return undefined;
+      const ts = line.slice(2, p1);
+      if (ts.length === 0) return undefined;
+      return {
+        timestamp: ts,
+        address: line.slice(p1 + 1, p2),
+        name: line.slice(p2 + 1, p3),
+        value: line.slice(p3 + 1),
+      };
+    };
+    const handleStdoutLine = (rawLine: string, streamBatch?: LiveSample[]): void => {
       const line = rawLine.trim();
       if (!line) {
         return;
+      }
+      if (isStreamMode) {
+        const sample = parseStreamLine(line);
+        if (sample !== undefined) {
+          streamBatch?.push(sample);
+          return;
+        }
       }
       if (this.pendingWrites.settle(line)) {
         this.slog(`[poll] write result: ${line}`);
@@ -1257,13 +1289,24 @@ export class LivePanelProvider {
       this.slog(`[poll] ${rawLine}`);
     };
     child.stdout?.on("data", (d: Buffer) => {
+      const streamBatch: LiveSample[] | undefined = isStreamMode ? [] : undefined;
       for (const line of stdoutFramer.push(d)) {
-        handleStdoutLine(line);
+        handleStdoutLine(line, streamBatch);
+      }
+      if (streamBatch !== undefined && streamBatch.length > 0) {
+        if (this.liveState !== "running" && !this.stopped) {
+          this.postStatus("running", "監視中 (Rust ストリーム)");
+        }
+        this.pushSamples(streamBatch);
       }
     });
     child.stdout?.on("end", () => {
+      const streamBatch: LiveSample[] | undefined = isStreamMode ? [] : undefined;
       for (const line of stdoutFramer.flush()) {
-        handleStdoutLine(line);
+        handleStdoutLine(line, streamBatch);
+      }
+      if (streamBatch !== undefined && streamBatch.length > 0) {
+        this.pushSamples(streamBatch);
       }
     });
     child.stderr?.on("data", (d: Buffer) => {
@@ -1353,10 +1396,14 @@ export class LivePanelProvider {
     // 100ms tick showed 1 sample in 10 and lagged the wire by a tenth of a
     // second. Coalescing below still bounds one tick to N rows (one per
     // watched name), and each postMessage fans out to 3 webviews.
-    const tailMs = 10;
-    this.tailTimer = setInterval(() => {
-      void this.tailOnce();
-    }, tailMs);
+    // In Rust --stream mode, samples arrive directly over stdout pipe with zero
+    // disk I/O, so no 10ms CSV tail timer is needed.
+    if (!isStreamMode) {
+      const tailMs = 10;
+      this.tailTimer = setInterval(() => {
+        void this.tailOnce();
+      }, tailMs);
+    }
   }
   /**
    * Incremental CSV tail: reads only bytes appended since the last tick
@@ -1519,6 +1566,40 @@ export class LivePanelProvider {
     const fresh = merged.slice(current.length);
     this.slog(`watchlist: +${incoming.join(",")} (${current.length} -> ${merged.length})${fresh.length > 0 ? ` [${fresh.join(",")}]` : ""}`);
     this.post({ kind: "live-watchlist", names: merged });
+    await this.applyWatchlistChange(merged);
+  }
+  /**
+   * Apply a watchlist change with zero-overhead hot reload when the Rust
+   * sidecar is already streaming; stops immediately when empty; falls back
+   * to a full restart otherwise.
+   */
+  private async applyWatchlistChange(next: readonly string[]): Promise<void> {
+    if (next.length === 0) {
+      await this.stop();
+      return;
+    }
+    if (
+      this.child !== undefined
+      && this.child.stdin?.writable === true
+      && this.pollBackend === "rust"
+      && this.resolution !== undefined
+      && !this.stopped
+    ) {
+      const filter = filterWatchedSymbols(this.resolution, next);
+      if (filter.unmatched.length === 0 && filter.symbols.length > 0) {
+        const payload = {
+          cmd: "watch",
+          symbols: filter.symbols.map((s) => ({
+            name: s.name,
+            address: s.address,
+            size: s.size,
+          })),
+        };
+        this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+        this.slog(`watchlist: hot-reload ${filter.symbols.length} symbol(s) via Rust stdin (0ms reconnect)`);
+        return;
+      }
+    }
     await this.restart();
   }
   /** Remove watched names; a struct prefix takes its whole subtree with it. */
@@ -1539,9 +1620,9 @@ export class LivePanelProvider {
     this.post({ kind: "live-watchlist", names: kept });
     const removed = before.length - kept.length;
     this.post({ kind: "live-watchlist-note", summary: `${drop.join(", ")} を除外しました (${removed} 件)` });
-    await this.restart();
+    await this.applyWatchlistChange(kept);
   }
-  /** Atomic batch update (add + remove) with a single storage write and restart. */
+  /** Atomic batch update (add + remove) with a single storage write and hot-reload or restart. */
   async updateWatchlist(addRaw: readonly string[], removeRaw: readonly string[]): Promise<void> {
     const adds = addRaw.map((s) => s.trim()).filter((s) => s !== "");
     const removes = removeRaw.map((s) => s.trim()).filter((s) => s !== "");
@@ -1572,7 +1653,7 @@ export class LivePanelProvider {
     if (removes.length > 0) {
       this.post({ kind: "live-watchlist-note", summary: `${removes.join(", ")} を除外しました` });
     }
-    await this.restart();
+    await this.applyWatchlistChange(next);
   }
   /** Remove a variable from the watchlist, then restart the session. */
   private async removeWatchFlow(name: string): Promise<void> {
@@ -1665,9 +1746,21 @@ export class LivePanelProvider {
     if (names.length === 0) {
       return out;
     }
+    const unresolved = names.filter((n) => {
+      if (this.leafMeta.has(n)) return false;
+      const dot = `${n}.`;
+      const br = `${n}[`;
+      for (const key of this.leafMeta.keys()) {
+        if (key.startsWith(dot) || key.startsWith(br)) return false;
+      }
+      return true;
+    });
+    if (unresolved.length === 0) {
+      return out;
+    }
     try {
       const r = await spawnCli("arm-none-eabi-nm", ["-S", "--defined-only", elf]);
-      for (const n of names) {
+      for (const n of unresolved) {
         const addr = parseNmSymbol(`${r.stdout}\n${r.stderr}`, n);
         if (addr !== undefined) {
           out.set(n, addr);

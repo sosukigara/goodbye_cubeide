@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   buildPollInvocation,
   buildResolveInvocation,
@@ -89,6 +89,62 @@ describe("Rust native sidecar dispatcher", () => {
       expect(lines[0]).toBe("timestamp,address,name,value");
       expect(lines.length).toBeGreaterThanOrEqual(4);
       expect(lines[1]).toMatch(/^\d+\.\d+,0x20000000,g_counter,0x[0-9a-f]{8}$/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams zero-disk TSV over stdout and hot-reloads watchlist via stdin", async () => {
+    const bin = resolveRustSidecarBin(scriptsDir);
+    if (bin === undefined) {
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), "stm32-rust-stream-"));
+    try {
+      const resJson = join(dir, "res.json");
+      writeFileSync(
+        resJson,
+        JSON.stringify({
+          base: "0x20000000",
+          size: 32,
+          symbols: [{ name: "g_init", address: "0x20000000", size: 4 }],
+        }),
+      );
+      const out = await new Promise<string>((resolve, reject) => {
+        const child = spawn(bin, [
+          "poll",
+          "--resolution", resJson,
+          "--hz", "100",
+          "--seconds", "0.25",
+          "--stream",
+          "--mock",
+        ]);
+        let stdout = "";
+        let switched = false;
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+          if (!switched && stdout.includes("\tg_init\t")) {
+            switched = true;
+            child.stdin.write(
+              `${JSON.stringify({
+                cmd: "watch",
+                symbols: [{ name: "g_hot", address: "0x20000010", size: 4 }],
+              })}\n`,
+            );
+          }
+        });
+        child.on("error", reject);
+        child.on("close", (code) => {
+          if (code === 0) resolve(stdout);
+          else reject(new Error(`sidecar exited with code ${code}`));
+        });
+      });
+      const lines = out.trim().split("\n");
+      const initLines = lines.filter((l) => l.startsWith("S\t") && l.includes("\tg_init\t"));
+      const hotLines = lines.filter((l) => l.startsWith("S\t") && l.includes("\tg_hot\t"));
+      expect(initLines.length).toBeGreaterThanOrEqual(1);
+      expect(hotLines.length).toBeGreaterThanOrEqual(1);
+      expect(hotLines[0]).toMatch(/^S\t\d+\.\d+\t0x20000010\tg_hot\t0x[0-9a-f]{8}$/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -16,6 +16,7 @@ const EXIT_NO_WATCH: i32 = 6;
 const MAX_MEMBER_SIZE: usize = 64;
 const MAX_BLOCK_SPAN: u64 = 4096;
 const MAX_BLOCK_GAP: u64 = 32;
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Args, Debug)]
 pub struct PollArgs {
@@ -23,9 +24,13 @@ pub struct PollArgs {
     #[arg(long = "resolution")]
     pub resolution: String,
 
-    /// Output CSV path
-    #[arg(long = "out")]
+    /// Output CSV path (optional when --stream is enabled)
+    #[arg(long = "out", default_value = "")]
     pub out: String,
+
+    /// Stream samples directly on stdout as compact TSV (zero disk I/O)
+    #[arg(long = "stream")]
+    pub stream: bool,
 
     /// Poll frequency in Hz
     #[arg(long = "hz", default_value_t = 100.0)]
@@ -88,6 +93,18 @@ struct WriteRequest {
     value_hex: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct WatchUpdateRequest {
+    cmd: String,
+    #[serde(default)]
+    symbols: Vec<ResolutionSymbol>,
+}
+
+enum StdinCommand {
+    Write(WriteRequest),
+    UpdateWatch(Vec<ResolutionSymbol>),
+}
+
 #[derive(Debug, Serialize)]
 struct WriteReply {
     id: serde_json::Value,
@@ -147,15 +164,20 @@ fn build_read_plan(mut leaves: Vec<WatchLeaf>) -> Vec<ReadBlock> {
     blocks
 }
 
-fn format_hex_value(bytes: &[u8]) -> String {
-    // Match live_poll.py: little-endian word bytes formatted as big-endian hex integer
-    // zero-padded to size*2 lowercase hex digits.
-    let mut out = String::with_capacity(2 + bytes.len() * 2);
-    out.push_str("0x");
+/// Zero-allocation stack hex formatter: formats little-endian bytes as
+/// `0x` + big-endian lowercase hex of exact `bytes.len() * 2` digits.
+#[inline]
+fn format_hex_stack<'a>(bytes: &[u8], out: &'a mut [u8; 2 + MAX_MEMBER_SIZE * 2]) -> &'a str {
+    out[0] = b'0';
+    out[1] = b'x';
+    let mut pos = 2;
     for &b in bytes.iter().rev() {
-        out.push_str(&format!("{b:02x}"));
+        out[pos] = HEX_LUT[(b >> 4) as usize];
+        out[pos + 1] = HEX_LUT[(b & 0x0F) as usize];
+        pos += 2;
     }
-    out
+    // SAFETY: HEX_LUT and "0x" are pure ASCII.
+    unsafe { std::str::from_utf8_unchecked(&out[..pos]) }
 }
 
 fn decode_hex_bytes_le(hex_str: &str, size: usize) -> Option<Vec<u8>> {
@@ -173,7 +195,6 @@ fn decode_hex_bytes_le(hex_str: &str, size: usize) -> Option<Vec<u8>> {
     for i in (0..padded.len()).step_by(2) {
         be.push(u8::from_str_radix(&padded[i..i + 2], 16).ok()?);
     }
-    // Convert big-endian hex integer to little-endian byte slice of exact `size`
     let mut le = vec![0u8; size];
     for (idx, &b) in be.iter().rev().enumerate() {
         if idx < size {
@@ -186,6 +207,7 @@ fn decode_hex_bytes_le(hex_str: &str, size: usize) -> Option<Vec<u8>> {
 trait MemReader {
     fn read_words(&mut self, addr: u64, words: &mut [u32]) -> Result<(), String>;
     fn write_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String>;
+    fn on_tick(&mut self, _tick: u64) {}
 }
 
 struct MockReader {
@@ -203,6 +225,10 @@ impl MemReader for MockReader {
 
     fn write_bytes(&mut self, _addr: u64, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
+    }
+
+    fn on_tick(&mut self, tick: u64) {
+        self.tick = tick;
     }
 }
 
@@ -238,7 +264,7 @@ fn normalize_target_name(raw: &str) -> String {
     t.to_string()
 }
 
-fn spawn_stdin_reader() -> mpsc::Receiver<WriteRequest> {
+fn spawn_stdin_reader() -> mpsc::Receiver<StdinCommand> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -250,14 +276,39 @@ fn spawn_stdin_reader() -> mpsc::Receiver<WriteRequest> {
             if trimmed.is_empty() {
                 continue;
             }
+            if let Ok(upd) = serde_json::from_str::<WatchUpdateRequest>(trimmed) {
+                if upd.cmd == "watch" {
+                    if tx.send(StdinCommand::UpdateWatch(upd.symbols)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             if let Ok(req) = serde_json::from_str::<WriteRequest>(trimmed) {
-                if tx.send(req).is_err() {
+                if tx.send(StdinCommand::Write(req)).is_err() {
                     break;
                 }
             }
         }
     });
     rx
+}
+
+fn symbols_to_leaves(syms: Vec<ResolutionSymbol>) -> Vec<WatchLeaf> {
+    let mut leaves = Vec::with_capacity(syms.len());
+    for s in syms {
+        if s.size == 0 || s.size > MAX_MEMBER_SIZE {
+            continue;
+        }
+        if let Some(addr) = parse_hex_u64(&s.address) {
+            leaves.push(WatchLeaf {
+                name: s.name,
+                addr,
+                size: s.size,
+            });
+        }
+    }
+    leaves
 }
 
 pub fn run(args: PollArgs) -> i32 {
@@ -279,19 +330,7 @@ pub fn run(args: PollArgs) -> i32 {
     let win_base = parse_hex_u64(&res_file.base).unwrap_or(0);
     let win_end = win_base.saturating_add(res_file.size);
 
-    let mut leaves: Vec<WatchLeaf> = Vec::new();
-    for s in res_file.symbols {
-        if s.size == 0 || s.size > MAX_MEMBER_SIZE {
-            continue;
-        }
-        if let Some(addr) = parse_hex_u64(&s.address) {
-            leaves.push(WatchLeaf {
-                name: s.name,
-                addr,
-                size: s.size,
-            });
-        }
-    }
+    let mut leaves = symbols_to_leaves(res_file.symbols);
     for spec in &args.extra {
         if let Some(leaf) = parse_extra(spec) {
             leaves.push(leaf);
@@ -303,7 +342,7 @@ pub fn run(args: PollArgs) -> i32 {
         return EXIT_NO_WATCH;
     }
 
-    let blocks = build_read_plan(leaves);
+    let mut blocks = build_read_plan(leaves);
 
     let mut reader: Box<dyn MemReader> = if args.mock {
         Box::new(MockReader { tick: 0 })
@@ -332,27 +371,37 @@ pub fn run(args: PollArgs) -> i32 {
         Box::new(ProbeRsReader { session })
     };
 
-    let out_file = match File::create(&args.out) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("live_poll: cannot create CSV {}: {e}", args.out);
+    let mut csv: Option<BufWriter<File>> = if !args.out.is_empty() {
+        let out_file = match File::create(&args.out) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("live_poll: cannot create CSV {}: {e}", args.out);
+                return 1;
+            }
+        };
+        let mut w = BufWriter::with_capacity(16 * 1024, out_file);
+        if writeln!(w, "timestamp,address,name,value").is_err() || w.flush().is_err() {
+            eprintln!("live_poll: failed writing CSV header");
             return 1;
         }
+        Some(w)
+    } else {
+        None
     };
-    let mut csv = BufWriter::new(out_file);
-    if writeln!(csv, "timestamp,address,name,value").is_err() || csv.flush().is_err() {
-        eprintln!("live_poll: failed writing CSV header");
-        return 1;
-    }
 
-    let write_rx = spawn_stdin_reader();
+    let stdout_handle = io::stdout();
+    let mut stdout_buf = BufWriter::with_capacity(32 * 1024, stdout_handle.lock());
+
+    let cmd_rx = spawn_stdin_reader();
     let hz = args.hz.clamp(1.0, 1000.0);
     let period = Duration::from_secs_f64(1.0 / hz);
     let max_dur = Duration::from_secs_f64(args.seconds.max(0.0));
     let start = Instant::now();
     let mut next_tick = start;
-    let mut words_buf: Vec<u32> = Vec::new();
-    let mut verify_buf: Vec<u32> = Vec::new();
+    let mut words_buf: Vec<u32> = Vec::with_capacity(1024);
+    let mut verify_buf: Vec<u32> = Vec::with_capacity(32);
+    let mut raw_stack = [0u8; MAX_MEMBER_SIZE];
+    let mut hex_stack = [0u8; 2 + MAX_MEMBER_SIZE * 2];
     let mut tick_idx: u64 = 0;
 
     loop {
@@ -361,56 +410,74 @@ pub fn run(args: PollArgs) -> i32 {
             break;
         }
 
-        // Drain any pending write requests from stdin
-        while let Ok(req) = write_rx.try_recv() {
-            let reply = match parse_hex_u64(&req.address) {
-                Some(addr) if req.size > 0 && req.size <= MAX_MEMBER_SIZE => {
-                    let allowed = (win_end > win_base && addr >= win_base && addr + req.size as u64 <= win_end)
-                        || blocks.iter().any(|b| b.leaves.iter().any(|l| l.addr == addr && l.size == req.size));
-                    if !allowed {
-                        WriteReply {
+        // Drain any pending stdin commands (hot watchlist update or memory write)
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                StdinCommand::UpdateWatch(syms) => {
+                    blocks = build_read_plan(symbols_to_leaves(syms));
+                }
+                StdinCommand::Write(req) => {
+                    let reply = match parse_hex_u64(&req.address) {
+                        Some(addr) if req.size > 0 && req.size <= MAX_MEMBER_SIZE => {
+                            let allowed = (win_end > win_base
+                                && addr >= win_base
+                                && addr + req.size as u64 <= win_end)
+                                || blocks.iter().any(|b| {
+                                    b.leaves
+                                        .iter()
+                                        .any(|l| l.addr == addr && l.size == req.size)
+                                });
+                            if !allowed {
+                                WriteReply {
+                                    id: req.id,
+                                    ok: false,
+                                    name: req.name,
+                                    error: Some(
+                                        "address outside allowed watched/DebugGlobal range"
+                                            .to_string(),
+                                    ),
+                                }
+                            } else if let Some(bytes) = decode_hex_bytes_le(&req.value_hex, req.size)
+                            {
+                                match reader.write_bytes(addr, &bytes) {
+                                    Ok(()) => WriteReply {
+                                        id: req.id,
+                                        ok: true,
+                                        name: req.name,
+                                        error: None,
+                                    },
+                                    Err(e) => WriteReply {
+                                        id: req.id,
+                                        ok: false,
+                                        name: req.name,
+                                        error: Some(e),
+                                    },
+                                }
+                            } else {
+                                WriteReply {
+                                    id: req.id,
+                                    ok: false,
+                                    name: req.name,
+                                    error: Some("invalid hex value".to_string()),
+                                }
+                            }
+                        }
+                        _ => WriteReply {
                             id: req.id,
                             ok: false,
                             name: req.name,
-                            error: Some("address outside allowed watched/DebugGlobal range".to_string()),
-                        }
-                    } else if let Some(bytes) = decode_hex_bytes_le(&req.value_hex, req.size) {
-                        match reader.write_bytes(addr, &bytes) {
-                            Ok(()) => WriteReply {
-                                id: req.id,
-                                ok: true,
-                                name: req.name,
-                                error: None,
-                            },
-                            Err(e) => WriteReply {
-                                id: req.id,
-                                ok: false,
-                                name: req.name,
-                                error: Some(e),
-                            },
-                        }
-                    } else {
-                        WriteReply {
-                            id: req.id,
-                            ok: false,
-                            name: req.name,
-                            error: Some("invalid hex value".to_string()),
-                        }
+                            error: Some("invalid address or size".to_string()),
+                        },
+                    };
+                    if let Ok(line) = serde_json::to_string(&reply) {
+                        let _ = writeln!(stdout_buf, "{line}");
+                        let _ = stdout_buf.flush();
                     }
                 }
-                _ => WriteReply {
-                    id: req.id,
-                    ok: false,
-                    name: req.name,
-                    error: Some("invalid address or size".to_string()),
-                },
-            };
-            if let Ok(line) = serde_json::to_string(&reply) {
-                println!("{line}");
-                let _ = io::stdout().flush();
             }
         }
 
+        reader.on_tick(tick_idx);
         let ts = start.elapsed().as_secs_f64();
         for blk in &blocks {
             words_buf.resize(blk.word_count, 0);
@@ -420,11 +487,11 @@ pub fn run(args: PollArgs) -> i32 {
             }
             for leaf in &blk.leaves {
                 let byte_off = (leaf.addr - blk.start_word_addr) as usize;
-                let mut raw = vec![0u8; leaf.size];
-                for i in 0..leaf.size {
+                let slice = &mut raw_stack[..leaf.size];
+                for (i, dst) in slice.iter_mut().enumerate() {
                     let pos = byte_off + i;
                     let w = words_buf[pos / 4];
-                    raw[i] = ((w >> ((pos % 4) * 8)) & 0xFF) as u8;
+                    *dst = ((w >> ((pos % 4) * 8)) & 0xFF) as u8;
                 }
                 // Tear guard for >4-byte members
                 if leaf.size > 4 {
@@ -435,7 +502,7 @@ pub fn run(args: PollArgs) -> i32 {
                     if reader.read_words(l_start, &mut verify_buf).is_ok() {
                         let off2 = (leaf.addr - l_start) as usize;
                         let mut torn = false;
-                        for (i, &b) in raw.iter().enumerate() {
+                        for (i, &b) in slice.iter().enumerate() {
                             let pos = off2 + i;
                             let b2 = ((verify_buf[pos / 4] >> ((pos % 4) * 8)) & 0xFF) as u8;
                             if b2 != b {
@@ -448,13 +515,31 @@ pub fn run(args: PollArgs) -> i32 {
                         }
                     }
                 }
-                let val_hex = format_hex_value(&raw);
-                if writeln!(csv, "{ts:.6},0x{:08x},{},{}", leaf.addr, leaf.name, val_hex).is_err() {
-                    return 1;
+                let val_hex = format_hex_stack(slice, &mut hex_stack);
+                if args.stream {
+                    if writeln!(
+                        stdout_buf,
+                        "S\t{ts:.6}\t0x{:08x}\t{}\t{val_hex}",
+                        leaf.addr, leaf.name
+                    )
+                    .is_err()
+                    {
+                        return EXIT_OK;
+                    }
+                }
+                if let Some(ref mut w) = csv {
+                    if writeln!(w, "{ts:.6},0x{:08x},{},{val_hex}", leaf.addr, leaf.name).is_err() {
+                        return 1;
+                    }
                 }
             }
         }
-        let _ = csv.flush();
+        if args.stream {
+            let _ = stdout_buf.flush();
+        }
+        if let Some(ref mut w) = csv {
+            let _ = w.flush();
+        }
 
         tick_idx += 1;
         next_tick += period;
@@ -464,7 +549,6 @@ pub fn run(args: PollArgs) -> i32 {
         } else {
             next_tick = now;
         }
-        let _ = tick_idx;
     }
 
     EXIT_OK

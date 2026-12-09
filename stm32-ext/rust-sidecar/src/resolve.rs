@@ -6,6 +6,7 @@ use gimli::{
 use object::{elf, Object, ObjectSection, ObjectSymbol, SectionFlags, SymbolKind};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -141,6 +142,10 @@ struct ParsedUnits<'a> {
     vars_by_linkage: HashMap<String, (usize, UnitOffset)>,
     /// Global variables indexed by source name -> (unit_idx, type_offset).
     vars_by_name: HashMap<String, (usize, UnitOffset)>,
+    /// Memoized display type names by (unit_idx, UnitOffset).
+    display_cache: RefCell<HashMap<(usize, UnitOffset), String>>,
+    /// Memoized byte sizes by (unit_idx, UnitOffset).
+    size_cache: RefCell<HashMap<(usize, UnitOffset), u64>>,
 }
 
 fn is_ram_section(name: &str, flags: SectionFlags, kind: object::SectionKind) -> bool {
@@ -406,6 +411,8 @@ impl<'a> ParsedUnits<'a> {
             complete_types,
             vars_by_linkage,
             vars_by_name,
+            display_cache: RefCell::new(HashMap::new()),
+            size_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -501,6 +508,19 @@ impl<'a> ParsedUnits<'a> {
         if depth > 12 {
             return "?".to_string();
         }
+        if depth == 0 {
+            if let Some(cached) = self.display_cache.borrow().get(&loc) {
+                return cached.clone();
+            }
+        }
+        let res = self.display_type_uncached(loc, depth);
+        if depth == 0 {
+            self.display_cache.borrow_mut().insert(loc, res.clone());
+        }
+        res
+    }
+
+    fn display_type_uncached(&self, loc: (usize, UnitOffset), depth: usize) -> String {
         if let Some(unqual) = self.peel_qualifiers(loc) {
             if let Ok(e) = self.units[unqual.0].entry(unqual.1) {
                 if e.tag() == gimli::DW_TAG_typedef {
@@ -574,6 +594,19 @@ impl<'a> ParsedUnits<'a> {
         if depth > 12 {
             return 0;
         }
+        if depth == 0 {
+            if let Some(&cached) = self.size_cache.borrow().get(&loc) {
+                return cached;
+            }
+        }
+        let res = self.type_size_uncached(loc, depth);
+        if depth == 0 {
+            self.size_cache.borrow_mut().insert(loc, res);
+        }
+        res
+    }
+
+    fn type_size_uncached(&self, loc: (usize, UnitOffset), depth: usize) -> u64 {
         let Some(core) = self.peel(loc) else {
             return 0;
         };
